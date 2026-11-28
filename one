@@ -1,0 +1,1756 @@
+ ==UserScript==
+// @name         Earn — AstraFlip Tools
+// @namespace    https://earn.tools/
+// @version      2.0.0
+// @description  Earn tools for AstraFlip: buy-to-match battles, joinable lobby, custom pattern editor with hit-rate tracking, roulette auto play, giveaway joiner, insights.
+// @author       Earn
+// @match        https://astraflip.com/*
+// @match        https://www.astraflip.com/*
+// @grant        GM_addStyle
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  // ── config ─────────────────────────────────────────────────────────────────
+  const CFG = {
+    brand: 'Earn',
+    version: '2.0.0',
+    logo: 'data:image/svg+xml,%3Csvg xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22 width%3D%2232%22 height%3D%2232%22 viewBox%3D%220 0 32 32%22%3E%3Cdefs%3E%3ClinearGradient id%3D%22g%22 x1%3D%220%25%22 y1%3D%220%25%22 x2%3D%22100%25%22 y2%3D%22100%25%22%3E%3Cstop offset%3D%220%25%22 stop-color%3D%22%23d4d4d4%22%2F%3E%3Cstop offset%3D%22100%25%22 stop-color%3D%22%23888%22%2F%3E%3C%2FlinearGradient%3E%3C%2Fdefs%3E%3Crect width%3D%2232%22 height%3D%2232%22 rx%3D%228%22 fill%3D%22%230e0e12%22%2F%3E%3Crect x%3D%221%22 y%3D%221%22 width%3D%2230%22 height%3D%2230%22 rx%3D%227%22 fill%3D%22none%22 stroke%3D%22rgba(255,255,255,.12)%22 stroke-width%3D%221%22%2F%3E%3Ctext x%3D%2216%22 y%3D%2222.5%22 font-family%3D%22system-ui%2Csans-serif%22 font-size%3D%2219%22 font-weight%3D%22900%22 fill%3D%22url(%23g)%22 text-anchor%3D%22middle%22%3EE%3C%2Ftext%3E%3C%2Fsvg%3E',
+  };
+  const VER = CFG.version, BRAND = CFG.brand, LOGO = CFG.logo;
+
+  // ── small helpers ──────────────────────────────────────────────────────────
+  const $ = (s, r) => (r || document).querySelector(s);
+  const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const cl = (v, a, b) => Math.max(a, Math.min(b, v));
+  const enc = encodeURIComponent;
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const errMsg = (e) => (e && e.message ? e.message : String(e));
+  const h = (html) => { const t = document.createElement('template'); t.innerHTML = html.trim(); return t.content.firstElementChild; };
+  const ls = {
+    get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+    set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
+  };
+
+  const KEYS = {
+    autoBuy: 'af_autobuy', autoGiveaway: 'af_gw', notifications: 'af_notif',
+    gwEvery: 'af_gw_every', gwMinValue: 'af_gw_min', maxSpend: 'af_maxspend',
+    opacity: 'af_opacity', pos: 'af_pos',
+  };
+  const C = {
+    autoBuy: GM_getValue(KEYS.autoBuy, false),
+    autoGiveaway: GM_getValue(KEYS.autoGiveaway, true),
+    notifications: GM_getValue(KEYS.notifications, true),
+    gwEvery: GM_getValue(KEYS.gwEvery, 15),
+    gwMinValue: GM_getValue(KEYS.gwMinValue, 0),
+    maxSpend: GM_getValue(KEYS.maxSpend, 0),
+    opacity: GM_getValue(KEYS.opacity, 0.78),
+    pos: GM_getValue(KEYS.pos, null),
+  };
+  function persist(k) { GM_setValue(KEYS[k], C[k]); }
+
+  const S = { user: null, panel: null, tab: 'home', lastGame: null, dialogOpenedAt: 0, prevDialogOpen: false, timers: [] };
+  const every = (fn, ms) => { const id = setInterval(fn, ms); S.timers.push(id); return id; };
+
+  // ── api ────────────────────────────────────────────────────────────────────
+  const MAX_CART = 20, MAX_PAGES = 8, PAGE = 60, MAX_SIDE = 10;
+  let cachedSettings = null, myId = null;
+
+  const _fetch = window.fetch;
+  window.fetch = function (...args) {
+    const p = _fetch.apply(this, args);
+    try {
+      const url = typeof args[0] === 'string' ? args[0] : args[0] && args[0].url;
+      const m = url && url.match(/\/api\/coinflips\/([A-Za-z0-9]+)(?:\?|$)/);
+      if (m && m[1] !== 'history') {
+        p.then((res) => { if (res.ok) S.lastGame = { id: m[1], at: Date.now() }; }).catch(() => {});
+      }
+    } catch (e) {}
+    return p;
+  };
+
+  async function apiReq(path, opts) {
+    const res = await fetch(path, Object.assign({ credentials: 'include' }, opts));
+    const data = await res.json().catch(() => null);
+    if (!res.ok) throw new Error((data && data.error && (data.error.message || data.error.code)) || 'HTTP ' + res.status);
+    return data;
+  }
+  const apiGet = (path) => apiReq(path);
+  const apiPost = (path, body) => apiReq(path, {
+    method: 'POST',
+    headers: body === undefined ? {} : { 'content-type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+
+  const now = () => Date.now();
+  function usable(entry) {
+    if (!entry || entry.status !== 'AVAILABLE') return false;
+    if (entry.item && entry.item.projected) return false;
+    if (entry.holdUntil && new Date(entry.holdUntil).getTime() > now()) return false;
+    if (entry.clearsAt && new Date(entry.clearsAt).getTime() > now()) return false;
+    return true;
+  }
+  function fmtValue(v) {
+    const a = Math.abs(v);
+    if (a >= 1e6) return (v / 1e6).toFixed(2).replace(/\.?0+$/, '') + 'M';
+    if (a >= 1e3) return (v / 1e3).toFixed(a >= 99950 ? 0 : a >= 9995 ? 1 : 2).replace(/\.?0+$/, '') + 'K';
+    return String(Math.round(v));
+  }
+  function fmtCents(c) {
+    const neg = c < 0;
+    return (neg ? '-$' : '$') + (Math.abs(c) / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+  const fmtTime = (ts) => ts ? new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '--';
+
+  // ── toasts ─────────────────────────────────────────────────────────────────
+  const TOAST_ICONS = {
+    success: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>',
+    error: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>',
+    warn: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>',
+    info: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>',
+  };
+  const TOAST_TITLES = { success: 'Done', error: 'Something went wrong', warn: 'Heads up', info: 'Info' };
+  const TOAST_MS = 5000;
+  let toastWrap = null;
+  function toast(msg, type) {
+    if (C.notifications === false) return;
+    type = type || 'info';
+    if (!toastWrap) {
+      toastWrap = document.createElement('div');
+      toastWrap.id = 'e-toast-wrap';
+      document.body.appendChild(toastWrap);
+    }
+    const t = h('<div class="e-toast"><div class="e-toast-in"><div class="e-toast-ic ti-' + type + '">' + (TOAST_ICONS[type] || TOAST_ICONS.info) +
+      '</div><div class="e-toast-body"><div class="e-toast-title"></div><div class="e-toast-msg"></div></div>' +
+      '<button class="e-toast-x" aria-label="Dismiss"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button></div>' +
+      '<div class="e-toast-bar tb-' + type + '" style="animation:e-toast-bar ' + TOAST_MS + 'ms linear forwards"></div></div>');
+    $('.e-toast-title', t).textContent = TOAST_TITLES[type] || 'Notice';
+    $('.e-toast-msg', t).textContent = String(msg);
+    toastWrap.appendChild(t);
+    requestAnimationFrame(() => t.classList.add('in'));
+    const dismiss = () => { t.classList.remove('in'); t.classList.add('out'); setTimeout(() => t.remove(), 350); };
+    const auto = setTimeout(dismiss, TOAST_MS);
+    $('.e-toast-x', t).addEventListener('click', () => { clearTimeout(auto); dismiss(); });
+  }
+
+  // ── market + buy-to-match ──────────────────────────────────────────────────
+  async function getTolerance() {
+    if (cachedSettings && cachedSettings.valueTolerance != null) return cachedSettings.valueTolerance;
+    const data = await apiGet('/api/settings');
+    cachedSettings = (data && data.settings) || {};
+    return cachedSettings.valueTolerance != null ? cachedSettings.valueTolerance : 0.1;
+  }
+  async function getMyId() {
+    if (myId) return myId;
+    try {
+      const data = await apiGet('/api/auth/me');
+      myId = (data && (data.user ? data.user.id : data.id)) || null;
+    } catch (e) { myId = null; }
+    return myId;
+  }
+  async function fetchUser() {
+    try {
+      const data = await apiGet('/api/auth/me');
+      S.user = (data && (data.user || data)) || null;
+      if (S.user && S.user.id) myId = S.user.id;
+    } catch (e) {}
+  }
+  async function getBalance() {
+    try {
+      const w = await apiGet('/api/wallet');
+      return (w && w.wallet && w.wallet.balanceCents) || (w && w.balanceCents) || 0;
+    } catch (e) { return 0; }
+  }
+
+  async function fetchCandidates() {
+    const out = [], seen = new Set();
+    const pull = async (sort, pages) => {
+      for (let p = 0; p < pages; p++) {
+        const data = await apiGet('/api/market?sort=' + sort + '&offset=' + (p * PAGE) + '&limit=' + PAGE);
+        const listings = (data && data.listings) || [];
+        const total = (data && data.total) || 0;
+        for (const l of listings) {
+          if (!l || !l.id || seen.has(l.id) || l.mine) continue;
+          if (!l.item || !(l.item.value > 0) || !(l.priceCents > 0)) continue;
+          seen.add(l.id); out.push(l);
+        }
+        if (listings.length < PAGE || p * PAGE + PAGE >= total) break;
+      }
+    };
+    await pull('rate', MAX_PAGES);
+    await pull('value', 4);
+    return out;
+  }
+
+  function bestSol(lo, hi, pool, budget) {
+    if (hi <= 0 || !pool.length) return null;
+    const byPrice = pool.slice().sort((a, b) => a.priceCents - b.priceCents);
+    const byValue = pool.slice().sort((a, b) => a.item.value - b.item.value || a.priceCents - b.priceCents);
+    let best = null;
+    const consider = (sol) => {
+      if (sol && (!best || sol.items.length < best.items.length ||
+          (sol.items.length === best.items.length && sol.cost < best.cost))) best = sol;
+    };
+    for (const l of byPrice) {
+      if (l.priceCents > budget) break;
+      if (l.item.value >= lo && l.item.value <= hi) { consider({ items: [l], cost: l.priceCents, added: l.item.value }); break; }
+    }
+    for (const order of [byPrice, byValue]) {
+      const picked = []; let sum = 0, cost = 0;
+      for (const l of order) {
+        if (picked.length >= MAX_CART) break;
+        if (cost + l.priceCents > budget) continue;
+        if (sum + l.item.value > hi) continue;
+        picked.push(l); sum += l.item.value; cost += l.priceCents;
+        if (sum >= lo) { consider({ items: picked.slice(), cost, added: sum }); break; }
+      }
+    }
+    return best;
+  }
+  function solveForBase(lo, hi, cands, budget, preferIds) {
+    if (preferIds && preferIds.size) {
+      const same = cands.filter((l) => preferIds.has(l.item.assetId));
+      const sol = bestSol(lo, hi, same, budget);
+      if (sol) return Object.assign({}, sol, { sameItem: true });
+    }
+    return bestSol(lo, hi, cands, budget);
+  }
+  function findFit(min, max, usableEntries, cands, budget, withPairs) {
+    if (withPairs === undefined) withPairs = true;
+    const entries = usableEntries.filter((e) => e.id && e.item && e.item.value > 0);
+    const labelOf = (e) => (e.item.acronym || e.item.name || 'item') + ' (' + fmtValue(e.item.value) + ')';
+    const bases = [{ label: 'no items', value: 0, entryIds: [], ids: new Set() }];
+    for (const e of entries) {
+      const v = e.item.value;
+      if (v < max) bases.push({ label: labelOf(e), value: v, entryIds: [e.id], ids: new Set(e.item.assetId ? [e.item.assetId] : []) });
+    }
+    if (withPairs && entries.length <= 30) {
+      for (let i = 0; i < entries.length; i++) for (let j = i + 1; j < entries.length; j++) {
+        const a = entries[i], b = entries[j], s = a.item.value + b.item.value;
+        if (s < max) bases.push({ label: labelOf(a) + ' + ' + labelOf(b), value: s, entryIds: [a.id, b.id], ids: new Set([a.item.assetId, b.item.assetId].filter(Boolean)) });
+      }
+    }
+    let bestOwn = null, bestNone = null;
+    const score = (cur, cand) => !cur || cand.items.length < cur.items.length || (cand.items.length === cur.items.length && cand.cost < cur.cost);
+    for (const b of bases) {
+      if (b.value >= min && b.value <= max) return { base: b, items: [], cost: 0, added: 0, alreadyFits: true };
+      const sol = solveForBase(min - b.value, max - b.value, cands, budget, b.ids);
+      if (!sol) continue;
+      const cand = Object.assign({ base: b }, sol);
+      if (b.value > 0) { if (score(bestOwn, cand)) bestOwn = cand; }
+      else if (score(bestNone, cand)) bestNone = cand;
+    }
+    return bestOwn || bestNone;
+  }
+  function pickJoinIds(entries, min, max, preferredIds) {
+    preferredIds = preferredIds || new Set();
+    const usableE = entries.filter((e) => e.id && e.item && e.item.value > 0);
+    const pref = usableE.filter((e) => preferredIds.has(e.id));
+    const rest = usableE.filter((e) => !preferredIds.has(e.id));
+    const attempt = (base, pool) => {
+      const picked = base.slice();
+      let sum = picked.reduce((s, e) => s + e.item.value, 0);
+      if (sum > max || picked.length > MAX_SIDE) return null;
+      for (const e of pool) {
+        if (sum >= min || picked.length >= MAX_SIDE) break;
+        if (sum + e.item.value <= max) { picked.push(e); sum += e.item.value; }
+      }
+      return sum >= min && sum <= max && picked.length <= MAX_SIDE ? picked.map((e) => e.id) : null;
+    };
+    let ids = attempt(pref, rest.slice().sort((a, b) => a.item.value - b.item.value));
+    if (ids) return ids;
+    ids = attempt([], usableE.slice().sort((a, b) => a.item.value - b.item.value));
+    if (ids) return ids;
+    return attempt([], usableE.slice().sort((a, b) => b.item.value - a.item.value));
+  }
+  async function autoJoinAfterBuy(gameId, min, max, fit, listings) {
+    const want = listings.map((l) => ({ assetId: l.item.assetId, value: l.item.value }));
+    const baseIds = new Set(fit.base.entryIds || []);
+    const boughtNames = listings.slice(0, 3).map((l) => l.item.name).join(', ');
+    for (let attempt = 0; attempt < 15; attempt++) {
+      await sleep(1500);
+      const inv = await apiGet('/api/inventory').catch(() => null);
+      const entries = ((inv && inv.items) || []).filter(usable);
+      const used = new Set(baseIds), boughtIds = [];
+      for (const w of want) {
+        let e = entries.find((x) => !used.has(x.id) && x.item.assetId === w.assetId && x.item.value === w.value);
+        if (!e) e = entries.find((x) => !used.has(x.id) && x.item.assetId === w.assetId && !boughtIds.includes(x.id));
+        if (e) { used.add(e.id); boughtIds.push(e.id); }
+      }
+      if (boughtIds.length < want.length && attempt < 12) continue;
+      const ids = pickJoinIds(entries, min, max, new Set([...baseIds, ...boughtIds]));
+      if (!ids) { toast('Bought ' + boughtNames + ' but could not build a valid set. Open Join and use Auto select.', 'warn'); return; }
+      try {
+        await apiPost('/api/coinflips/' + enc(gameId) + '/join', { itemIds: ids });
+        toast('Joined the battle with ' + ids.length + ' item(s): ' + boughtNames + '. Good luck!', 'success');
+        return;
+      } catch (e) {
+        toast('Join failed: ' + errMsg(e) + '. Select items manually.', 'error');
+        return;
+      }
+    }
+    toast('The purchase may still be crediting. Open Join and use Auto select in a moment.', 'warn');
+  }
+
+  async function runBuy(gameId, btn, opts) {
+    opts = opts || {};
+    const old = btn ? btn.textContent : '';
+    if (btn) { btn.disabled = true; btn.textContent = 'Loading…'; btn.classList.add('ld'); }
+    const statusEl = document.getElementById('af-buy-status');
+    const setStatus = (t) => { if (statusEl) { statusEl.innerHTML = t; statusEl.className = 'e-res sh'; } };
+    try {
+      const [gameData, tol, me, inv, wallet] = await Promise.all([
+        apiGet('/api/coinflips/' + enc(gameId)),
+        getTolerance(), getMyId(), apiGet('/api/inventory'), getBalance(),
+      ]);
+      const game = gameData && gameData.game;
+      if (!game) throw new Error('Battle not found.');
+      if (game.kind !== 'ITEMS') throw new Error('This battle uses dollars, not limiteds. Nothing to buy.');
+      if (game.status !== 'WAITING' || game.joiner) throw new Error('This battle is no longer open.');
+      if (me && game.host && game.host.user && game.host.user.id === me) throw new Error('You hosted this battle.');
+      const hostValue = game.host && game.host.value;
+      if (!(hostValue > 0)) throw new Error('Could not read the battle value.');
+      const min = Math.ceil(hostValue * (1 - tol));
+      const max = Math.floor(hostValue * (1 + tol));
+      const usableEntries = ((inv && inv.items) || []).filter(usable);
+      const balance = wallet;
+      if (btn) btn.textContent = 'Scanning market…';
+      setStatus('Scanning the market for ' + fmtValue(min) + ' to ' + fmtValue(max) + '…');
+      const cands = await fetchCandidates();
+      if (!cands.length) throw new Error('No marketplace listings found.');
+      const fit = findFit(min, max, usableEntries, cands, balance);
+      if (!fit) throw new Error('No combination lands inside ' + fmtValue(min) + ' to ' + fmtValue(max) + ' within your ' + fmtCents(balance) + ' balance.');
+      if (fit.alreadyFits) {
+        setStatus('You already have <b>' + esc(fit.base.label) + '</b>, which fits this bracket. Open Join and select it.');
+        toast('Your items already fit this bracket.', 'info');
+        return;
+      }
+      if (balance <= 0) throw new Error('Your balance is $0.00. Deposit dollars first.');
+      if (C.maxSpend && fit.cost > C.maxSpend) throw new Error('This needs ' + fmtCents(fit.cost) + ', above your ' + fmtCents(C.maxSpend) + ' spend cap (Settings).');
+      const picked = fit.items;
+      const hostName = game.host && game.host.user && game.host.user.username;
+      const total = fit.base.value + fit.added;
+      const preview = 'Join ' + (hostName || 'this battle') + ' worth ~' + fmtValue(total) +
+        ' (bracket ' + fmtValue(min) + ' - ' + fmtValue(max) + ')?\n' +
+        'Using: ' + fit.base.label + '\n' +
+        'Buy ' + picked.length + ' item(s) for ' + fmtCents(fit.cost) + ' (~' + fmtValue(fit.added) + ' value)' +
+        (fit.sameItem ? ', same item(s) as yours' : ', closest value match') + '.\n' +
+        'Balance after: ' + fmtCents(balance - fit.cost) + '.';
+      if (!opts.skipConfirm && !window.confirm(preview)) { setStatus('Cancelled.'); return; }
+      if (btn) btn.textContent = 'Buying ' + picked.length + '…';
+      setStatus('Buying ' + picked.length + ' listing(s) for <b>' + fmtCents(fit.cost) + '</b>…');
+      const payload = picked.map((l) => ({ id: l.id, priceCents: l.priceCents }));
+      await apiPost('/api/market/buy', { listings: payload });
+      const names = picked.slice(0, 3).map((l) => l.item.name).join(', ') + (picked.length > 3 ? ' +' + (picked.length - 3) + ' more' : '');
+      setStatus('Bought <b>' + esc(names) + '</b>. Joining…');
+      toast('Bought ' + picked.length + ' item(s) for ' + fmtCents(fit.cost) + ' vs ' + (hostName || 'battle') + ': ' + names, 'success');
+      await autoJoinAfterBuy(gameId, min, max, fit, picked);
+    } catch (e) {
+      setStatus('Failed: ' + esc(errMsg(e)));
+      toast('Buy-to-match failed: ' + errMsg(e), 'error');
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = old; btn.classList.remove('ld'); }
+    }
+  }
+
+  async function joinUsd(game, btn) {
+    const cents = game.host && game.host.cents;
+    const hostName = game.host && game.host.user && game.host.user.username;
+    if (!C.autoBuy && !window.confirm('Join $' + ((cents || 0) / 100).toFixed(2) + ' coinflip vs ' + (hostName || 'player') + '?')) return;
+    const old = btn.textContent;
+    btn.disabled = true; btn.textContent = 'Joining…';
+    try {
+      await apiPost('/api/usd-flips/' + enc(game.id) + '/join', {});
+      toast('Joined $' + ((cents || 0) / 100).toFixed(2) + ' coinflip vs ' + (hostName || 'player') + '.', 'success');
+    } catch (e) {
+      toast('Join failed: ' + errMsg(e), 'error');
+    } finally {
+      btn.disabled = false; btn.textContent = old;
+    }
+  }
+
+  // ── battle targeting ───────────────────────────────────────────────────────
+  const gameIdFromUrl = () => new URLSearchParams(location.search).get('game');
+  const dialogOpen = () => !!document.querySelector('[role="dialog"], [data-scope="dialog"]');
+  function currentBattleId() {
+    const urlId = gameIdFromUrl();
+    const open = dialogOpen();
+    if (open && S.lastGame && S.lastGame.at >= S.dialogOpenedAt - 2000) return S.lastGame.id;
+    return urlId || (open && S.lastGame ? S.lastGame.id : null);
+  }
+
+  // ── data loaders ───────────────────────────────────────────────────────────
+  let candCache = { at: 0, list: [] };
+  async function getCands() {
+    if (candCache.list.length && Date.now() - candCache.at < 60000) return candCache.list;
+    const list = await fetchCandidates();
+    candCache = { at: Date.now(), list };
+    return list;
+  }
+  async function loadLobby() {
+    const [lobby, inv, wallet, me, tol] = await Promise.all([
+      apiGet('/api/coinflips'), apiGet('/api/inventory'), getBalance(), getMyId(), getTolerance(),
+    ]);
+    const balance = wallet;
+    const usableEntries = ((inv && inv.items) || []).filter(usable);
+    const games = ((lobby && lobby.games) || []).filter((g) => g && g.status === 'WAITING' && !g.joiner);
+    const mine = games.filter((g) => me && g.host && g.host.user && g.host.user.id === me);
+    const open = games.filter((g) => !(me && g.host && g.host.user && g.host.user.id === me));
+    const hasItems = open.some((g) => g.kind === 'ITEMS');
+    const cands = hasItems ? await getCands() : [];
+    const byId = {};
+    for (const g of open) {
+      if (g.kind === 'USD') {
+        const need = (g.host && g.host.cents) || 0;
+        byId[g.id] = { can: balance >= need && need > 0, cost: need, text: fmtCents(need), winPct: 50 };
+      } else {
+        const v = g.host && g.host.value;
+        if (!(v > 0)) { byId[g.id] = { can: false }; continue; }
+        const min = Math.ceil(v * (1 - tol));
+        const max = Math.floor(v * (1 + tol));
+        const fit = findFit(min, max, usableEntries, cands, balance, false);
+        const jt = fit ? fit.base.value + fit.added : 0;
+        const winPct = jt > 0 ? Math.round((jt / (v + jt)) * 100) : null;
+        byId[g.id] = fit
+          ? fit.alreadyFits ? { can: true, cost: 0, text: 'ready', min, max, winPct }
+            : { can: true, cost: fit.cost, text: fmtCents(fit.cost), min, max, winPct }
+          : { can: false, min, max };
+      }
+    }
+    open.sort((a, b) => ((byId[b.id] || {}).can ? 1 : 0) - ((byId[a.id] || {}).can ? 1 : 0) ||
+      new Date(b.createdAt) - new Date(a.createdAt));
+    return { open: open.slice(0, 30), mine: mine.slice(0, 10), byId, me, balance, afford: open.filter((g) => (byId[g.id] || {}).can).length };
+  }
+
+  // ── pattern engine ─────────────────────────────────────────────────────────
+  // Sequences are arrays of single letters: 'H' | 'T' | 'E', oldest first.
+  const SYM = { HEADS: 'H', TAILS: 'T', EDGE: 'E' };
+  const FULL = { H: 'HEADS', T: 'TAILS', E: 'EDGE' };
+  const symOf = (s) => SYM[s] || null;
+  const clampConf = (n) => Math.max(35, Math.min(96, Math.round(n)));
+  const riskOf = (c) => (c >= 75 ? 'LOW' : c >= 55 ? 'MED' : 'HIGH');
+  const otherSide = (s) => (s === 'H' ? 'T' : s === 'T' ? 'H' : null);
+
+  function spotSeq(seq) {
+    if (seq.length < 4) return { patterns: [], streak: null };
+    const out = [];
+    for (const side of new Set(seq)) {
+      const followers = [];
+      for (let i = 0; i < seq.length - 1; i++) if (seq[i] === side) followers.push(seq[i + 1]);
+      if (followers.length < 3) continue;
+      const counts = {};
+      for (const f of followers) counts[f] = (counts[f] || 0) + 1;
+      const [top, n] = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
+      if (n === followers.length) out.push(side + '→' + top);
+      else if (n / followers.length >= 0.8) out.push(side + '→' + top + '~');
+    }
+    let streak = null;
+    const last = seq[seq.length - 1];
+    let run = 0;
+    for (let i = seq.length - 1; i >= 0 && seq[i] === last; i--) run++;
+    if (run >= 2) streak = last + '×' + run;
+    return { patterns: out, streak };
+  }
+  const spotCoinflip = (gamesDesc) => spotSeq(gamesDesc.slice().reverse().map((g) => symOf(g.result)).filter((s) => s === 'H' || s === 'T'));
+
+  // ── your patterns ──
+  // Written as "HHT>T": when the last results end with H H T, the next is expected to be T.
+  // * matches anything. An optional name goes before a pipe:  Streak break | HHH>T
+  const PAT_KEY = 'af_custom_pats_v1';
+  let customPats = (ls.get(PAT_KEY, []) || []).filter((p) => p && typeof p.seq === 'string' && /^[HTE*]{1,12}$/.test(p.seq) && /^[HTE]$/.test(p.next));
+  const saveCustom = () => ls.set(PAT_KEY, customPats);
+
+  function parsePatternLine(line) {
+    let name = '', body = String(line || '');
+    const bar = body.indexOf('|');
+    if (bar >= 0) { name = body.slice(0, bar).trim().slice(0, 40); body = body.slice(bar + 1); }
+    const t = body.toUpperCase().replace(/→|->|=>/g, '>').replace(/[\s,]+/g, '').replace(/\?/g, '*');
+    const m = t.match(/^([HTE*]{1,12})>([HTE])$/);
+    return m ? { name, seq: m[1], next: m[2] } : null;
+  }
+  function addPatterns(text) {
+    let added = 0, dup = 0, bad = 0;
+    for (const line of String(text || '').split(/\n+/)) {
+      if (!line.trim()) continue;
+      const p = parsePatternLine(line);
+      if (!p) { bad++; continue; }
+      if (customPats.some((x) => x.seq === p.seq && x.next === p.next)) { dup++; continue; }
+      customPats.push({ id: 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), name: p.name, seq: p.seq, next: p.next, on: true });
+      added++;
+    }
+    if (added) saveCustom();
+    return { added, dup, bad };
+  }
+
+  function matchAt(arr, pat, end) {
+    const L = pat.length;
+    if (end < L) return false;
+    for (let k = 0; k < L; k++) { const c = pat[k]; if (c !== '*' && arr[end - L + k] !== c) return false; }
+    return true;
+  }
+  const statMemo = new WeakMap();
+  function patStats(p, arr) {
+    let m = statMemo.get(arr);
+    if (!m) { m = new Map(); statMemo.set(arr, m); }
+    const key = p.seq + '>' + p.next;
+    if (m.has(key)) return m.get(key);
+    let occ = 0, hits = 0;
+    for (let i = p.seq.length; i < arr.length; i++) {
+      if (matchAt(arr, p.seq, i)) { occ++; if (arr[i] === p.next) hits++; }
+    }
+    const v = { occ, hits };
+    m.set(key, v);
+    return v;
+  }
+  // Starts at 70% for a brand-new pattern, then moves with the record it actually builds on logged rounds.
+  const PRIOR_N = 8, PRIOR_P = 0.7;
+  const patConf = (st) => clampConf(100 * (st.hits + PRIOR_N * PRIOR_P) / (st.occ + PRIOR_N));
+
+  function customPreds(seq, hist) {
+    const out = [];
+    const hs = hist && hist.length >= seq.length ? hist : seq;
+    for (const p of customPats) {
+      if (!p.on || !matchAt(seq, p.seq, seq.length)) continue;
+      const st = patStats(p, hs);
+      out.push({
+        side: p.next, confidence: patConf(st), kind: 'custom', custom: true,
+        label: p.name || (p.seq + '→' + p.next),
+        desc: 'Your pattern ' + p.seq + '→' + p.next + ': ' + (st.occ ? st.hits + ' of ' + st.occ + ' hit in logged rounds' : 'no logged rounds yet'),
+      });
+    }
+    return out;
+  }
+
+  // ── built-in detectors ──
+  function detect(seq) {
+    const preds = [], N = seq.length;
+    if (N < 10) return preds;
+
+    // A) repeating cycles
+    for (let p = 2; p <= 6; p++) {
+      const win = Math.min(N, p * 4);
+      let match = 0, total = 0;
+      for (let i = N - win; i < N; i++) {
+        if (i - p < 0) continue;
+        total++;
+        if (seq[i] === seq[i - p]) match++;
+      }
+      if (total >= p * 2 && match / total >= 0.9) {
+        preds.push({
+          side: seq[N - p], kind: 'cycle', label: 'cycle ×' + p,
+          confidence: clampConf(52 + (match / total) * 22 + Math.min(Math.floor(win / p), 6) * 3),
+          desc: 'Last ' + win + ' results repeat every ' + p + ', so ' + seq[N - p] + ' is next',
+        });
+      }
+    }
+
+    // B) context rules, recent occurrences weigh more
+    for (let n = 1; n <= 4; n++) {
+      const ctx = seq.slice(-n);
+      const counts = {};
+      let occ = 0, wocc = 0;
+      for (let i = n; i < N; i++) {
+        let ok = true;
+        for (let k = 0; k < n; k++) if (seq[i - n + k] !== ctx[k]) { ok = false; break; }
+        if (!ok) continue;
+        const w = Math.pow(0.985, N - 1 - i);
+        occ++; wocc += w; counts[seq[i]] = (counts[seq[i]] || 0) + w;
+      }
+      if (occ < 3) continue;
+      const [top, cnt] = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
+      const purity = cnt / wocc;
+      if (purity >= 0.75) {
+        preds.push({
+          side: top, kind: 'rule', label: ctx.join(' ') + ' → ' + top,
+          confidence: clampConf(38 + purity * 30 + Math.min(occ, 15) * 1.4 + (n - 1) * 1.5),
+          desc: 'Seen ' + occ + ' times, went ' + top + ' ' + Math.round(purity * 100) + '% (recent rounds weigh more)',
+        });
+      }
+    }
+
+    // C) streak behaviour
+    const last = seq[N - 1];
+    let run = 0;
+    for (let i = N - 1; i >= 0 && seq[i] === last; i--) run++;
+    if (run >= 2) {
+      let cont = 0, brk = 0;
+      for (let i = 1; i < N; i++) {
+        let r = 0;
+        for (let j = i - 1; j >= 0 && seq[j] === seq[i - 1]; j--) r++;
+        if (r === run && seq[i - 1] === last) { if (seq[i] === last) cont++; else brk++; }
+      }
+      const tot = cont + brk;
+      if (tot >= 3) {
+        const pCont = cont / tot;
+        let other = null, otherN = 0;
+        for (const s of new Set(seq)) {
+          if (s === last) continue;
+          const n = seq.filter((x) => x === s).length;
+          if (n > otherN) { otherN = n; other = s; }
+        }
+        const side = pCont >= 0.5 ? last : other;
+        if (side) {
+          preds.push({
+            side, kind: 'streak', label: run + '×' + last + (pCont >= 0.5 ? ' continues' : ' breaks'),
+            confidence: clampConf(40 + Math.abs(pCont - 0.5) * 55 + Math.min(tot, 15) * 0.8),
+            desc: 'Runs of ' + run + ' ' + last + ': ' + cont + ' continued, ' + brk + ' broke',
+          });
+        }
+      }
+    }
+
+    // D) run-length echo: recent runs share one length, so the current run ends at that length
+    const runs = [];
+    for (const s of seq) { if (runs.length && runs[runs.length - 1].s === s) runs[runs.length - 1].n++; else runs.push({ s, n: 1 }); }
+    if (runs.length >= 4) {
+      const cur = runs[runs.length - 1], done = runs.slice(0, -1);
+      const L = done[done.length - 1].n;
+      let same = 0;
+      for (let i = done.length - 1; i >= 0 && done[i].n === L; i--) same++;
+      const opp = otherSide(cur.s);
+      if (same >= 3 && L >= 2 && opp) {
+        const side = cur.n >= L ? opp : cur.s;
+        preds.push({
+          side, kind: 'runs', label: 'runs of ' + L + (cur.n >= L ? ' end' : ' build'),
+          confidence: clampConf(52 + Math.min(same, 6) * 5),
+          desc: 'The last ' + same + ' runs were ' + L + ' long, current run is ' + cur.n,
+        });
+      }
+    }
+    return preds;
+  }
+
+  // How each detector has done on this same history (walk-forward), used to nudge its confidence.
+  let accMemo = { key: '', v: {} };
+  function kindAcc(seq) {
+    const key = seq.join('');
+    if (accMemo.key === key) return accMemo.v;
+    const acc = {}, N = seq.length;
+    for (let i = Math.max(12, N - 40); i < N; i++) {
+      const best = {};
+      for (const p of detect(seq.slice(0, i))) if (!best[p.kind] || p.confidence > best[p.kind].confidence) best[p.kind] = p;
+      for (const k in best) { const a = acc[k] || (acc[k] = { h: 0, n: 0 }); a.n++; if (best[k].side === seq[i]) a.h++; }
+    }
+    accMemo = { key, v: acc };
+    return acc;
+  }
+
+  function predictSeq(seq, o) {
+    o = o || {};
+    let preds = [];
+    if (o.builtin !== false) {
+      preds = detect(seq);
+      if (preds.length) {
+        const acc = kindAcc(seq);
+        for (const p of preds) {
+          const a = acc[p.kind];
+          if (a && a.n >= 6) {
+            const r = (a.h + 2) / (a.n + 4);
+            p.confidence = clampConf(p.confidence * (0.8 + r * 0.4));
+            p.desc += ' · detector ' + a.h + '/' + a.n + ' lately';
+          }
+        }
+      }
+    }
+    if (o.custom !== false) preds = preds.concat(customPreds(seq, o.hist));
+    for (const p of preds) p.risk = riskOf(p.confidence);
+    const best = {};
+    for (const p of preds) if (!best[p.side] || p.confidence > best[p.side].confidence) best[p.side] = p;
+    const out = Object.values(best).sort((a, b) => b.confidence - a.confidence);
+    out.raw = preds;
+    return out;
+  }
+
+  // ── roulette state, history log and engine ─────────────────────────────────
+  const ROU_KEY = 'af_rou_v1';
+  function rouDefaults() {
+    return {
+      mode: 'preset', autoPlay: false, autoLearn: false,
+      betCents: null, learnCents: null, learnTarget: 50, learnDone: 0,
+      minConf: 70, stopLoss: null, takeProfit: null, lossStreakStop: null, betCap: null,
+      ruleWinN: 0, ruleWinM: 1, ruleLossN: 0, ruleLossM: 1,
+      stats: { played: 0, wins: 0, losses: 0, profit: 0, winStreak: 0, lossStreak: 0 },
+      patterns: {}, pending: null, lastBetRound: null, minCents: 100, maxCents: 0,
+    };
+  }
+  let rou = (function () {
+    const saved = ls.get(ROU_KEY, null) || {};
+    return Object.assign(rouDefaults(), saved, { stats: Object.assign(rouDefaults().stats, saved.stats || {}), patterns: saved.patterns || {} });
+  })();
+  const saveRou = () => ls.set(ROU_KEY, rou);
+
+  const RLOG_KEY = 'af_rou_log_v1', RLOG_MAX = 4000;
+  let rlog = ls.get(RLOG_KEY, null) || { seq: '', last: null };
+  let rlogMemo = { s: null, a: [] };
+  function rlogArr() {
+    if (rlogMemo.s !== rlog.seq) rlogMemo = { s: rlog.seq, a: rlog.seq.split('') };
+    return rlogMemo.a;
+  }
+  function rlogObserve(st) {
+    if (!st) return;
+    let ch = false;
+    if (!rlog.seq) {
+      const rec = (st.recent || []).map((r) => r && symOf(r.side)).filter(Boolean).reverse();
+      if (rec.length) { rlog.seq = rec.join(''); rlog.last = (st.previous && st.previous.id) || null; ch = true; }
+    }
+    const prev = st.previous;
+    if (prev && prev.id && prev.id !== rlog.last && prev.status === 'COMPLETED') {
+      const s = symOf(prev.result);
+      if (s) rlog.seq += s;
+      rlog.last = prev.id; ch = true;
+    }
+    if (ch) { if (rlog.seq.length > RLOG_MAX) rlog.seq = rlog.seq.slice(-RLOG_MAX); ls.set(RLOG_KEY, rlog); }
+  }
+
+  const RS = { state: null, at: 0 };
+  let rouUI = null; // set by whichever roulette-aware tab is on screen
+
+  async function rouLimits() {
+    if (!cachedSettings) { try { cachedSettings = ((await apiGet('/api/settings')) || {}).settings || {}; } catch (e) {} }
+    rou.minCents = (cachedSettings && cachedSettings.rouletteMinCents) || rou.minCents;
+    rou.maxCents = (cachedSettings && cachedSettings.rouletteMaxCents) || rou.maxCents;
+    return rou;
+  }
+
+  // adaptive: weight each candidate by how its label has actually done for you
+  function pickFrom(list, mode) {
+    if (!list.length) return null;
+    if (mode !== 'adaptive') return list[0];
+    let best = null;
+    for (const p of list.raw || list) {
+      const st = rou.patterns[p.label] || { w: 0, l: 0 };
+      const acc = (st.w + 1) / (st.w + st.l + 2);
+      const score = p.confidence * (0.6 + acc * 0.9);
+      if (!best || score > best.score) best = { p, score, acc };
+    }
+    if (!best) return list[0];
+    const adj = clampConf(best.p.confidence * (0.7 + best.acc * 0.6));
+    return Object.assign({}, best.p, { confidence: adj, risk: riskOf(adj) });
+  }
+
+  function rouView() {
+    const st = RS.state;
+    if (!st) return null;
+    const sides = (st.recent || []).map((r) => r && r.side).filter((s) => symOf(s));
+    const seq = sides.slice(0, 80).reverse().map(symOf);
+    const cur = st.current;
+    const rolling = !cur || cur.status !== 'OPEN' || !!(cur.endsAt && cur.endsAt - Date.now() < 4000);
+    const hist = rlogArr();
+    const list = seq.length ? predictSeq(seq, { hist: hist.length >= seq.length ? hist : seq, builtin: rou.mode !== 'custom' }) : [];
+    return { st, sides, seq, cur, rolling, list, pick: pickFrom(list, rou.mode) };
+  }
+
+  function rouAmount() {
+    const base = rou.autoPlay ? rou.betCents : (rou.learnCents || rou.minCents);
+    if (!base) return 0;
+    let mult = 1;
+    if (rou.ruleWinN && rou.stats.winStreak >= rou.ruleWinN) mult *= rou.ruleWinM;
+    if (rou.ruleLossN && rou.stats.lossStreak >= rou.ruleLossN) mult *= rou.ruleLossM;
+    let amt = Math.round(base * mult);
+    if (rou.maxCents) amt = Math.min(amt, rou.maxCents);
+    if (rou.betCap) amt = Math.min(amt, rou.betCap);
+    return amt;
+  }
+  function rouStopped() {
+    const s = rou.stats;
+    if (rou.stopLoss != null && s.profit <= -rou.stopLoss) return 'loss limit';
+    if (rou.takeProfit != null && s.profit >= rou.takeProfit) return 'profit target';
+    if (rou.lossStreakStop != null && s.lossStreak >= rou.lossStreakStop) return 'loss streak';
+    return null;
+  }
+  function stopAuto(why) {
+    const was = rou.autoPlay || rou.autoLearn;
+    rou.autoPlay = false; rou.autoLearn = false; saveRou();
+    if (was) toast('Roulette auto stopped: ' + why + '.', 'warn');
+    updateStatus(); if (rouUI) rouUI();
+  }
+  function setAutoPlay(on) {
+    if (on) {
+      if (!rou.betCents) { toast('Pick a bet amount in Roulette first.', 'warn'); return false; }
+      if (rou.autoLearn) { toast('Auto learn is running. Stop it first.', 'warn'); return false; }
+      rou.autoPlay = true;
+    } else rou.autoPlay = false;
+    saveRou(); updateStatus(); return true;
+  }
+  function setAutoLearn(on) {
+    if (on) {
+      if (!rou.learnCents && !rou.minCents) { toast('Pick a learn amount first.', 'warn'); return false; }
+      if (rou.autoPlay) { toast('Auto play is running. Stop it first.', 'warn'); return false; }
+      rou.autoLearn = true;
+    } else rou.autoLearn = false;
+    saveRou(); updateStatus(); return true;
+  }
+
+  async function rouResolve(previous) {
+    const pend = rou.pending;
+    if (!pend || !previous || previous.id !== pend.roundId || previous.status !== 'COMPLETED') return;
+    rou.pending = null;
+    const won = previous.result === pend.side;
+    let payout = pend.amount * (won ? 2 : 0);
+    try {
+      const me = await getMyId();
+      const myBet = (previous.bets || []).find((b) => b.user && b.user.id === me);
+      if (myBet && myBet.payoutCents != null) payout = myBet.payoutCents;
+    } catch (e) {}
+    const st = rou.stats;
+    st.played++;
+    st.profit += payout - pend.amount;
+    if (won) { st.wins++; st.winStreak++; st.lossStreak = 0; } else { st.losses++; st.lossStreak++; st.winStreak = 0; }
+    const ps = rou.patterns[pend.label] || (rou.patterns[pend.label] = { w: 0, l: 0 });
+    if (won) ps.w++; else ps.l++;
+    if (rou.autoLearn) rou.learnDone++;
+    if (rou.autoLearn && rou.learnTarget > 0 && rou.learnDone >= rou.learnTarget) {
+      rou.autoLearn = false;
+      toast('Auto learn finished ' + rou.learnTarget + ' matches.', 'success');
+    }
+    saveRou();
+    const why = rouStopped();
+    if (why && (rou.autoPlay || rou.autoLearn)) stopAuto(why + ' reached');
+    updateStatus();
+  }
+
+  async function rouAct() {
+    if (!rou.autoPlay && !rou.autoLearn) return;
+    const v = rouView();
+    if (!v) return;
+    if (v.st.previous) await rouResolve(v.st.previous);
+    if (!rou.autoPlay && !rou.autoLearn) return;
+    if (rou.pending && Date.now() - rou.pending.ts > 5 * 60 * 1000) { rou.pending = null; saveRou(); }
+    const why = rouStopped();
+    if (why) { stopAuto(why + ' reached'); return; }
+    const cur = v.cur;
+    if (!cur || cur.status !== 'OPEN') return;
+    if (cur.id === rou.lastBetRound || rou.pending) return;
+    if (cur.endsAt && cur.endsAt - Date.now() < 4000) return;
+    if (!v.pick) return;
+    if (v.seq.length < (rou.mode === 'custom' ? 1 : 10)) return;
+    if (rou.autoPlay && v.pick.confidence < rou.minConf) return;
+    await rouLimits();
+    const amount = rouAmount();
+    if (!amount || amount < rou.minCents) return;
+    const balance = await getBalance();
+    if (amount > balance) { stopAuto('balance too low for ' + fmtCents(amount)); return; }
+    const side = FULL[v.pick.side];
+    if (!side) return;
+    rou.lastBetRound = cur.id; // set first so an overlapping tick can never double-bet
+    try {
+      await apiPost('/api/roulette/bet', { side, amountCents: amount });
+    } catch (e) { rou.lastBetRound = null; return; }
+    rou.pending = { roundId: cur.id, side, label: v.pick.label, amount, ts: Date.now() };
+    saveRou();
+    toast((rou.autoLearn ? 'Learn bet: ' : 'Auto bet: ') + side + ' ' + fmtCents(amount) + ' (' + v.pick.confidence + '%, ' + v.pick.label + ')', 'info');
+  }
+
+  let rouBusy = false, rouLastPoll = 0;
+  function rouWanted() {
+    if (rou.autoPlay || rou.autoLearn) return 2000;
+    const open = S.panel && S.panel.classList.contains('open');
+    if (open && ['roulette', 'patterns', 'insights'].includes(S.tab)) return 2000;
+    return open ? 12000 : 30000; // keep the history log growing in the background
+  }
+  async function rouLoop() {
+    if (!rouBusy && Date.now() - rouLastPoll >= rouWanted()) {
+      rouBusy = true;
+      try {
+        const d = await apiGet('/api/roulette');
+        RS.state = d && d.state; RS.at = Date.now(); rouLastPoll = Date.now();
+        rlogObserve(RS.state);
+        await rouAct();
+        if (rouUI) rouUI();
+      } catch (e) { rouLastPoll = Date.now(); }
+      finally { rouBusy = false; }
+    }
+  }
+
+  // ── giveaways ──────────────────────────────────────────────────────────────
+  const GW_IDS = 'af_gw_ids', GW_STATS = '_af_gw_stats';
+  const GW = {
+    ids: new Set(ls.get(GW_IDS, []) || []),
+    stats: Object.assign({ count: 0, lastTs: 0, fails: 0, log: [] }, ls.get(GW_STATS, null) || {}),
+    list: [], checkedAt: 0, busy: false, tries: {}, skip: {}, ui: null,
+  };
+  const saveGw = () => { ls.set(GW_STATS, GW.stats); ls.set(GW_IDS, [...GW.ids].slice(-300)); };
+  const gwName = (g) => (g.items && g.items[0] && (g.items[0].acronym || g.items[0].name)) || fmtValue(g.value || 0);
+  const gwToday = () => { const d = new Date(); d.setHours(0, 0, 0, 0); return GW.stats.log.filter((e) => e.ok !== false && e.ts >= d.getTime()).length; };
+  const gwOpen = (g) => g && g.status === 'OPEN';
+  const gwMine = (g) => !!(g.joined || g.myEntry || GW.ids.has(g.id));
+
+  async function loadGwList() {
+    const d = await apiGet('/api/giveaways');
+    GW.list = (d && d.giveaways) || [];
+    GW.checkedAt = Date.now();
+    for (const g of GW.list) if (g && (g.joined || g.myEntry)) GW.ids.add(g.id);
+  }
+  async function checkGiveaways(force) {
+    if (GW.busy || (!C.autoGiveaway && !force)) return;
+    GW.busy = true;
+    try {
+      await loadGwList();
+      for (const g of GW.list) {
+        if (!gwOpen(g) || gwMine(g)) continue;
+        if (!force && C.gwMinValue && (g.value || 0) < C.gwMinValue) continue;
+        if ((GW.skip[g.id] || 0) > Date.now()) continue;
+        try {
+          await apiPost('/api/giveaways/' + enc(g.id) + '/join');
+          GW.ids.add(g.id); delete GW.tries[g.id];
+          GW.stats.count++; GW.stats.lastTs = Date.now();
+          GW.stats.log.unshift({ ts: Date.now(), name: gwName(g), ok: true });
+          toast('Giveaway entered: ' + gwName(g), 'success');
+        } catch (e) {
+          const m = errMsg(e);
+          if (/already|entered|joined/i.test(m)) { GW.ids.add(g.id); continue; }
+          GW.tries[g.id] = (GW.tries[g.id] || 0) + 1;
+          if (GW.tries[g.id] >= 3) {
+            GW.skip[g.id] = Date.now() + 5 * 60 * 1000; GW.tries[g.id] = 0;
+            GW.stats.fails++;
+            GW.stats.log.unshift({ ts: Date.now(), name: gwName(g) + ': ' + m, ok: false });
+          }
+        }
+        await sleep(250);
+      }
+      if (GW.stats.log.length > 50) GW.stats.log.length = 50;
+      saveGw();
+    } catch (e) {}
+    finally { GW.busy = false; if (GW.ui) GW.ui(); }
+  }
+  function gwLoop() {
+    checkGiveaways();
+    setTimeout(gwLoop, Math.max(5, +C.gwEvery || 15) * 1000);
+  }
+
+  // ── styles ─────────────────────────────────────────────────────────────────
+  GM_addStyle(`
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+:root { --e-ac: #c8c8d0; --e-pf: #4ade80; --e-ls: #f87171; --e-warn: #fbbf24; --e-H: #fbbf24; --e-T: #38bdf8; --e-E: #4ade80;
+  --e-text: #e8e8ee; --e-mute: rgba(255,255,255,.58); --e-dim: rgba(255,255,255,.4); --e-line: rgba(255,255,255,.08); --e-fill: rgba(255,255,255,.035); }
+@keyframes e-in { from { opacity: 0; transform: translateY(8px) scale(.98); } to { opacity: 1; transform: none; } }
+@keyframes e-toast-bar { from { width: 100%; } to { width: 0; } }
+
+#ep, #ep * { box-sizing: border-box; }
+#ep { position: fixed; z-index: 2147483646; width: min(640px, calc(100vw - 24px)); height: min(700px, calc(100vh - 24px));
+  min-width: min(440px, calc(100vw - 24px)); min-height: min(420px, calc(100vh - 24px)); max-width: calc(100vw - 8px); max-height: calc(100vh - 8px);
+  resize: both; overflow: hidden; display: none; flex-direction: column; color: var(--e-text);
+  font: 400 13px/1.45 Inter, system-ui, -apple-system, "Segoe UI", sans-serif; font-variant-numeric: tabular-nums; text-align: left;
+  background: rgba(12,12,17,var(--e-op,.78)); backdrop-filter: blur(32px) saturate(1.4); -webkit-backdrop-filter: blur(32px) saturate(1.4);
+  border: 1px solid rgba(255,255,255,.1); border-radius: 16px; box-shadow: 0 24px 80px rgba(0,0,0,.45), 0 0 0 1px rgba(255,255,255,.03); }
+#ep.open { display: flex; animation: e-in .22s ease both; }
+#ep button, #ep input, #ep select, #ep textarea { font: inherit; color: inherit; margin: 0; }
+#ep button { cursor: pointer; }
+#ep :focus-visible { outline: 2px solid rgba(220,220,232,.55); outline-offset: 2px; }
+
+#ep .e-hd { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-bottom: 1px solid var(--e-line); cursor: move; user-select: none; flex: none; }
+#ep .e-hd img { width: 26px; height: 26px; border-radius: 7px; flex: none; }
+#ep .e-hd-t { font-size: 14px; font-weight: 700; color: #fff; line-height: 1.2; }
+#ep .e-hd-t small { display: block; font-size: 11px; font-weight: 500; color: var(--e-dim); }
+#ep .e-hd-sp { flex: 1; min-width: 0; }
+#ep .e-status { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 10px; border-radius: 12px; font-size: 11px; font-weight: 600;
+  color: var(--e-dim); background: rgba(255,255,255,.05); border: 1px solid var(--e-line); white-space: nowrap; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+#ep .e-status::before { content: ''; flex: none; width: 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: .6; }
+#ep .e-status.on { color: var(--e-pf); border-color: rgba(74,222,128,.3); background: rgba(74,222,128,.08); }
+#ep .e-status.on::before { opacity: 1; }
+#ep .e-ib { width: 28px; height: 28px; flex: none; display: inline-flex; align-items: center; justify-content: center; border-radius: 8px;
+  border: 1px solid var(--e-line); background: rgba(255,255,255,.04); color: var(--e-mute); }
+#ep .e-ib:hover { background: rgba(255,255,255,.1); color: #fff; }
+#ep .e-ib svg { width: 14px; height: 14px; }
+
+#ep .e-main { display: flex; flex: 1; min-height: 0; }
+#ep .e-rail { flex: none; width: 70px; padding: 8px 6px; display: flex; flex-direction: column; gap: 2px; overflow-y: auto; border-right: 1px solid var(--e-line); scrollbar-width: none; }
+#ep .e-rail::-webkit-scrollbar { display: none; }
+#ep .e-tab { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 9px 0 7px; border: 0; border-radius: 10px; background: transparent; color: var(--e-dim); font-size: 10.5px; font-weight: 600; transition: background .15s, color .15s; }
+#ep .e-tab svg { width: 18px; height: 18px; }
+#ep .e-tab:hover { background: rgba(255,255,255,.05); color: var(--e-text); }
+#ep .e-tab.on { background: rgba(255,255,255,.09); color: #fff; }
+#ep .e-body { flex: 1; min-width: 0; overflow-y: auto; overflow-x: hidden; padding: 14px; container-type: inline-size; scrollbar-width: thin; scrollbar-color: rgba(255,255,255,.14) transparent; }
+#ep .e-ft { flex: none; display: flex; justify-content: space-between; gap: 12px; padding: 7px 28px 8px 14px; border-top: 1px solid var(--e-line); font-size: 11px; color: var(--e-dim); }
+
+#ep .e-stack { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+#ep .e-card { padding: 14px; border: 1px solid var(--e-line); border-radius: 12px; background: var(--e-fill); min-width: 0; }
+#ep .e-h { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; font-size: 12px; font-weight: 600; color: var(--e-mute); min-height: 22px; }
+#ep .e-title { font-size: 18px; font-weight: 700; color: #fff; line-height: 1.25; overflow-wrap: anywhere; }
+#ep .e-sub, #ep .e-line-d, #ep .e-note { font-size: 12px; color: var(--e-mute); }
+#ep .e-sub { margin-top: 2px; }
+#ep .e-note { margin-top: 10px; color: var(--e-dim); }
+#ep .e-g2, #ep .e-g3, #ep .e-g4 { display: grid; gap: 10px; min-width: 0; }
+#ep .e-g2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+#ep .e-g3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+#ep .e-g4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+#ep .e-g2 + .e-g2, #ep .e-g2 + .e-g3, #ep .e-g3 + .e-g2, #ep .e-g3 + .e-g3, #ep .e-line + .e-g2, #ep .e-line + .e-g3 { margin-top: 10px; }
+#ep .e-sec { margin: 14px 0 8px; font-size: 12px; font-weight: 600; color: var(--e-mute); }
+#ep .e-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+#ep .e-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+@container (max-width: 470px) {
+  #ep .e-g4, #ep .e-g3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+#ep .e-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+#ep .e-lbl { font-size: 11.5px; font-weight: 500; color: var(--e-dim); }
+#ep .e-in { width: 100%; min-width: 0; height: 34px; padding: 0 10px; border-radius: 9px; border: 1px solid rgba(255,255,255,.11); background: rgba(255,255,255,.05); color: var(--e-text); appearance: none; -webkit-appearance: none; }
+#ep select.e-in { padding-right: 28px; text-overflow: ellipsis; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23aaa' stroke-width='1.5' stroke-linecap='round'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 10px center; }
+#ep textarea.e-in { height: auto; min-height: 76px; padding: 8px 10px; resize: vertical; line-height: 1.5; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
+#ep .e-in option { background: #17171e; color: #eee; }
+#ep .e-in:hover { border-color: rgba(255,255,255,.2); }
+#ep input[type=range].e-in { padding: 0; height: 22px; background: none; border: 0; accent-color: #c8c8d0; }
+
+#ep .e-btn { height: 36px; padding: 0 14px; border-radius: 10px; border: 1px solid rgba(255,255,255,.13); background: rgba(255,255,255,.06); color: #fff; font-weight: 600; white-space: nowrap; transition: background .15s, border-color .15s; }
+#ep .e-btn:hover { background: rgba(255,255,255,.11); border-color: rgba(255,255,255,.22); }
+#ep .e-btn:active { transform: translateY(1px); }
+#ep .e-btn.pri { background: linear-gradient(180deg, #e6e6ec, #b8b8c3); color: #0d0d12; border-color: transparent; }
+#ep .e-btn.pri:hover { background: linear-gradient(180deg, #f2f2f6, #c6c6d0); }
+#ep .e-btn.dng { color: #fca5a5; border-color: rgba(248,113,113,.3); background: rgba(248,113,113,.08); }
+#ep .e-btn.dng:hover { background: rgba(248,113,113,.15); }
+#ep .e-btn.sm { height: 30px; padding: 0 10px; font-size: 12px; border-radius: 8px; }
+#ep .e-btn.w { width: 100%; }
+#ep .e-btn:disabled, #ep .e-btn.ld { opacity: .5; pointer-events: none; }
+
+#ep .e-tog { position: relative; flex: none; display: block; width: 40px; height: 22px; cursor: pointer; }
+#ep .e-tog input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+#ep .e-tog span { position: absolute; inset: 0; border-radius: 11px; background: rgba(255,255,255,.12); transition: background .18s; pointer-events: none; }
+#ep .e-tog span::after { content: ''; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #d4d4dc; transition: transform .18s, background .18s; }
+#ep .e-tog input:checked + span { background: rgba(74,222,128,.3); }
+#ep .e-tog input:checked + span::after { transform: translateX(18px); background: var(--e-pf); }
+#ep .e-tog input:focus-visible + span { outline: 2px solid rgba(220,220,232,.55); outline-offset: 2px; }
+
+#ep .e-line { display: flex; align-items: center; gap: 14px; padding: 9px 0; min-width: 0; }
+#ep .e-line:first-of-type { padding-top: 0; }
+#ep .e-line + .e-line { border-top: 1px solid var(--e-line); }
+#ep .e-line-t { flex: 1; min-width: 0; }
+#ep .e-line-n { font-weight: 600; color: #fff; }
+
+#ep .e-stat { padding: 10px 12px; border-radius: 10px; border: 1px solid var(--e-line); background: var(--e-fill); min-width: 0; }
+#ep .e-stat b { display: block; font-size: 17px; font-weight: 700; color: #fff; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#ep .e-stat small { display: block; font-size: 11.5px; color: var(--e-dim); }
+#ep .e-profit { color: var(--e-pf) !important; }
+#ep .e-loss { color: var(--e-ls) !important; }
+
+#ep .e-chip { display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 8px; border-radius: 7px; font-size: 11.5px; font-weight: 600; white-space: nowrap; color: var(--e-mute); background: rgba(255,255,255,.06); border: 1px solid var(--e-line); max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+#ep .e-chip.ok { color: var(--e-pf); border-color: rgba(74,222,128,.3); background: rgba(74,222,128,.08); }
+#ep .e-chip.warn { color: var(--e-warn); border-color: rgba(251,191,36,.3); background: rgba(251,191,36,.08); }
+#ep .e-chip.bad { color: var(--e-ls); border-color: rgba(248,113,113,.3); background: rgba(248,113,113,.08); }
+#ep .e-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+#ep .e-chips:empty { display: none; }
+
+#ep .e-cells { display: flex; flex-wrap: wrap; gap: 4px; }
+#ep .e-cell { --c: #8a8a94; display: inline-flex; align-items: center; justify-content: center; flex: none; width: 28px; height: 28px; border-radius: 8px; font-size: 12px; font-weight: 700; color: var(--c);
+  background: color-mix(in srgb, var(--c) 15%, transparent); border: 1px solid color-mix(in srgb, var(--c) 42%, transparent); }
+#ep .e-cell.sm { width: 22px; height: 22px; border-radius: 6px; font-size: 11px; }
+#ep .e-cell.latest { box-shadow: 0 0 0 2px rgba(255,255,255,.55); }
+#ep .s-H { --c: var(--e-H); } #ep .s-T { --c: var(--e-T); } #ep .s-E { --c: var(--e-E); }
+#ep .e-arrow { color: var(--e-dim); padding: 0 2px; }
+
+#ep .e-pred { display: flex; align-items: center; gap: 14px; min-width: 0; }
+#ep .e-pred-badge { --c: #55555e; flex: none; width: 54px; height: 54px; display: flex; align-items: center; justify-content: center; border-radius: 14px; font-size: 22px; font-weight: 800; color: #0b0b10; background: var(--c); }
+#ep .e-pred-badge.idle { color: var(--e-dim); background: rgba(255,255,255,.07); }
+#ep .e-pred-t { flex: 1; min-width: 0; }
+#ep .e-pred-n { font-size: 20px; font-weight: 700; color: #fff; line-height: 1.2; }
+#ep .e-pred-c { flex: none; text-align: right; }
+#ep .e-pred-c b { display: block; font-size: 20px; font-weight: 700; color: #fff; line-height: 1.2; }
+#ep .e-pred-c small { font-size: 11.5px; color: var(--e-dim); }
+
+#ep .e-seg { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 3px; padding: 3px; border-radius: 11px; background: rgba(255,255,255,.04); border: 1px solid var(--e-line); }
+#ep .e-seg button { height: 30px; border: 0; border-radius: 8px; background: transparent; color: var(--e-mute); font-size: 12px; font-weight: 600; }
+#ep .e-seg button:hover { color: #fff; }
+#ep .e-seg button.on { background: rgba(255,255,255,.11); color: #fff; }
+
+#ep .e-res { display: none; margin-top: 10px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--e-line); background: rgba(255,255,255,.04); font-size: 12px; color: var(--e-mute); overflow-wrap: anywhere; }
+#ep .e-res.sh { display: block; }
+#ep .e-res b { color: #fff; }
+#ep .e-empty { padding: 18px 0; text-align: center; font-size: 12px; color: var(--e-dim); }
+
+#ep .e-game { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 10px; padding: 10px 0; }
+#ep .e-game + .e-game { border-top: 1px solid var(--e-line); }
+#ep .e-game-t { font-weight: 600; color: #fff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#ep .e-game-d { font-size: 12px; color: var(--e-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#ep .e-game-c { font-size: 12px; font-weight: 600; color: var(--e-dim); white-space: nowrap; text-align: right; }
+#ep .e-game-c.ok { color: var(--e-pf); }
+#ep .e-kind { display: inline-block; min-width: 22px; margin-right: 6px; padding: 1px 5px; border-radius: 5px; font-size: 10.5px; font-weight: 700; text-align: center; background: rgba(255,255,255,.07); }
+#ep .e-kind.usd { color: var(--e-pf); } #ep .e-kind.it { color: var(--e-T); }
+
+#ep .e-pat { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: center; gap: 12px; padding: 11px 0; }
+#ep .e-pat + .e-pat { border-top: 1px solid var(--e-line); }
+#ep .e-pat-m { min-width: 0; }
+#ep .e-pat-seq { display: flex; align-items: center; flex-wrap: wrap; gap: 3px; margin-bottom: 4px; }
+#ep .e-pat-s { text-align: right; white-space: nowrap; }
+#ep .e-pat-s b { display: block; font-size: 15px; font-weight: 700; color: #fff; line-height: 1.2; }
+#ep .e-pat-s small { font-size: 11.5px; color: var(--e-dim); }
+#ep .e-pat.off .e-pat-seq, #ep .e-pat.off .e-pat-s { opacity: .45; }
+@container (max-width: 470px) {
+  #ep .e-pat { grid-template-columns: auto minmax(0, 1fr) auto; }
+  #ep .e-pat-s { grid-column: 2; grid-row: 2; text-align: left; }
+}
+
+#ep .e-keys { display: flex; flex-wrap: wrap; gap: 8px 16px; font-size: 12px; color: var(--e-mute); }
+#ep kbd { display: inline-block; min-width: 24px; padding: 1px 6px; margin-right: 6px; border-radius: 6px; border: 1px solid rgba(255,255,255,.18); background: rgba(255,255,255,.07); color: #fff; font: 600 11px/1.6 inherit; text-align: center; }
+
+#e-toast-wrap { position: fixed; bottom: 24px; left: 24px; z-index: 2147483647; display: flex; flex-direction: column-reverse; gap: 10px; pointer-events: none; max-width: calc(100vw - 48px); }
+.e-toast { width: 380px; max-width: 100%; position: relative; overflow: hidden; pointer-events: auto; opacity: 0; transform: translateY(12px); transition: opacity .3s, transform .3s;
+  background: rgba(14,14,19,.9); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px); border: 1px solid rgba(255,255,255,.1); border-radius: 14px; box-shadow: 0 16px 48px rgba(0,0,0,.5);
+  color: #e8e8ee; font: 400 13px/1.45 Inter, system-ui, sans-serif; }
+.e-toast.in { opacity: 1; transform: none; } .e-toast.out { opacity: 0; transform: translateY(8px); pointer-events: none; }
+.e-toast-in { display: flex; align-items: flex-start; gap: 12px; padding: 14px 14px 16px; }
+.e-toast-ic { flex: none; width: 32px; height: 32px; display: flex; align-items: center; justify-content: center; border-radius: 9px; }
+.e-toast-ic.ti-success { color: #4ade80; background: rgba(74,222,128,.12); } .e-toast-ic.ti-error { color: #f87171; background: rgba(248,113,113,.12); }
+.e-toast-ic.ti-warn { color: #fbbf24; background: rgba(251,191,36,.12); } .e-toast-ic.ti-info { color: #c8c8d0; background: rgba(200,200,208,.12); }
+.e-toast-body { flex: 1; min-width: 0; }
+.e-toast-title { font-weight: 700; color: #fff; margin-bottom: 2px; }
+.e-toast-msg { font-size: 12.5px; color: rgba(255,255,255,.62); overflow-wrap: anywhere; white-space: pre-line; }
+.e-toast-x { flex: none; width: 24px; height: 24px; display: flex; align-items: center; justify-content: center; border-radius: 7px; border: 0; background: transparent; color: rgba(255,255,255,.4); cursor: pointer; }
+.e-toast-x:hover { background: rgba(255,255,255,.08); color: #fff; }
+.e-toast-bar { position: absolute; left: 0; bottom: 0; height: 2px; }
+.tb-success { background: #4ade80; } .tb-error { background: #f87171; } .tb-warn { background: #fbbf24; } .tb-info { background: #c8c8d0; }
+
+#e-pill { position: fixed; z-index: 2147483646; display: none; align-items: center; gap: 2px; height: 48px; padding: 0 8px; border-radius: 24px; user-select: none;
+  background: rgba(14,14,19,.82); backdrop-filter: blur(24px); -webkit-backdrop-filter: blur(24px); border: 1px solid rgba(255,255,255,.1); box-shadow: 0 8px 32px rgba(0,0,0,.5); touch-action: none; }
+#e-pill.show { display: flex; animation: e-in .2s ease both; }
+#e-pill button { width: 36px; height: 36px; display: flex; align-items: center; justify-content: center; border: 0; border-radius: 50%; background: transparent; color: rgba(255,255,255,.55); cursor: pointer; }
+#e-pill button:hover { background: rgba(255,255,255,.1); color: #fff; }
+#e-pill button svg { width: 16px; height: 16px; }
+#e-pill .e-pill-logo img { width: 26px; height: 26px; border-radius: 7px; }
+#e-pill .e-pill-stop { color: #fca5a5; }
+
+@media (prefers-reduced-motion: reduce) { #ep, #ep *, .e-toast, #e-pill { animation: none !important; transition: none !important; } }
+`);
+
+  // ── ui building blocks ─────────────────────────────────────────────────────
+  const ic = (p) => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' + p + '</svg>';
+  const ICONS = {
+    home: ic('<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>'),
+    coinflip: ic('<circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18"/>'),
+    roulette: ic('<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><line x1="12" y1="3" x2="12" y2="8"/>'),
+    patterns: ic('<polyline points="3 17 9 11 13 15 21 7"/><polyline points="15 7 21 7 21 13"/>'),
+    insights: ic('<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>'),
+    giveaways: ic('<path d="M20 12v8H4v-8"/><path d="M2 7h20v5H2z"/><path d="M12 22V7"/><path d="M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7z"/><path d="M12 7h4.5a2.5 2.5 0 0 0 0-5C13 2 12 7 12 7z"/>'),
+    settings: ic('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>'),
+    min: ic('<line x1="5" y1="12" x2="19" y2="12"/>'),
+    x: ic('<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>'),
+    stop: ic('<rect x="6" y="6" width="12" height="12" rx="2"/>'),
+  };
+  const tog = (id, on) => '<label class="e-tog"><input type="checkbox"' + (id ? ' id="' + id + '"' : '') + (on ? ' checked' : '') + '><span></span></label>';
+  const rowT = (title, desc, control) => '<div class="e-line"><div class="e-line-t"><div class="e-line-n">' + title + '</div>' + (desc ? '<div class="e-line-d">' + desc + '</div>' : '') + '</div>' + control + '</div>';
+  const sel = (id, opts, val) => '<select id="' + id + '" class="e-in">' + opts.map((o) => '<option value="' + o.v + '"' + (String(val) === String(o.v) ? ' selected' : '') + '>' + o.l + '</option>').join('') + '</select>';
+  const fld = (label, control) => '<div class="e-field"><span class="e-lbl">' + label + '</span>' + control + '</div>';
+  const cell = (s, o) => { o = o || {}; return '<span class="e-cell' + (o.sm ? ' sm' : '') + (s === '*' ? '' : ' s-' + s) + (o.latest ? ' latest' : '') + '" title="' + (FULL[s] || 'Any result') + '">' + esc(s) + '</span>'; };
+  const SIDE_RGB = { H: '#fbbf24', T: '#38bdf8', E: '#4ade80' };
+  const bind = (root, sel_, fn) => { const el = $(sel_, root); if (el) el.addEventListener('change', () => fn(el.value, el)); return el; };
+
+  const AMT_OPTS = [{ v: '', l: 'Select amount' }, { v: 100, l: '$1.00' }, { v: 200, l: '$2.00' }, { v: 500, l: '$5.00' }, { v: 1000, l: '$10.00' }, { v: 2500, l: '$25.00' }, { v: 5000, l: '$50.00' }, { v: 10000, l: '$100.00' }];
+  const LEARN_OPTS = AMT_OPTS.slice(1);
+  const LOSS_OPTS = [{ v: '', l: 'Off' }, { v: 1000, l: '$10' }, { v: 5000, l: '$50' }, { v: 10000, l: '$100' }, { v: 25000, l: '$250' }];
+  const CAP_OPTS = [{ v: '', l: 'Off' }, { v: 500, l: '$5' }, { v: 1000, l: '$10' }, { v: 2500, l: '$25' }, { v: 5000, l: '$50' }, { v: 10000, l: '$100' }];
+  const SPEND_OPTS = [{ v: 0, l: 'Off' }, { v: 500, l: '$5' }, { v: 1000, l: '$10' }, { v: 2500, l: '$25' }, { v: 5000, l: '$50' }, { v: 10000, l: '$100' }, { v: 25000, l: '$250' }];
+  const CONF_OPTS = [50, 60, 70, 80, 90].map((v) => ({ v, l: v + '%' }));
+  const MATCH_OPTS = [10, 25, 50, 100, 0].map((v) => ({ v, l: v === 0 ? 'Continuous' : v + ' matches' }));
+  const STREAK_OPTS = [0, 2, 3, 4, 5].map((v) => ({ v, l: v === 0 ? 'Off' : v + ' in a row' }));
+  const MULT_OPTS = [{ v: 1, l: 'Same bet' }, { v: 2, l: '×2' }, { v: 3, l: '×3' }, { v: 0.5, l: '×0.5' }];
+  const EVERY_OPTS = [5, 10, 15, 30, 60].map((v) => ({ v, l: v + ' seconds' }));
+  const GWMIN_OPTS = [{ v: 0, l: 'Any value' }, { v: 1000, l: '1K or more' }, { v: 10000, l: '10K or more' }, { v: 100000, l: '100K or more' }, { v: 1000000, l: '1M or more' }];
+  const MODE_DESC = {
+    preset: 'Built-in detectors (cycles, context rules, streaks, run lengths), plus any of your patterns that match.',
+    adaptive: 'Same candidates, each weighted by how that exact pattern has done on your own bets.',
+    custom: 'Only your patterns. Nothing is picked unless one of them matches the latest rounds.',
+  };
+
+  function updateStatus() {
+    const el = $('#e-status');
+    if (!el) return;
+    const on = [];
+    if (rou.autoPlay) on.push('Auto play');
+    if (rou.autoLearn) on.push('Learning');
+    if (C.autoGiveaway) on.push('Giveaways');
+    el.className = 'e-status' + (on.length ? ' on' : '');
+    el.textContent = on.length ? on.join(' · ') : 'Automation off';
+  }
+  function stopAll() {
+    rou.autoPlay = false; rou.autoLearn = false; saveRou();
+    C.autoGiveaway = false; persist('autoGiveaway');
+    C.autoBuy = false; persist('autoBuy');
+    toast('All automation stopped. Buy confirmations are back on.', 'warn');
+    updateStatus();
+    if (S.panel && S.panel.classList.contains('open')) swTab(S.tab);
+  }
+
+  // ── home ───────────────────────────────────────────────────────────────────
+  function tabHome() {
+    const name = esc((S.user && (S.user.username || S.user.robloxUsername)) || 'there');
+    const d = h('<div class="e-stack">' +
+      '<div><div class="e-title">Welcome back, ' + name + '</div><div class="e-sub">Battles, roulette and giveaways in one place.</div></div>' +
+      '<div class="e-g4">' +
+      '<div class="e-stat"><b id="eh-bal">…</b><small>Balance</small></div>' +
+      '<div class="e-stat"><b id="eh-open">…</b><small>Open battles</small></div>' +
+      '<div class="e-stat"><b id="eh-gw">…</b><small>Giveaways today</small></div>' +
+      '<div class="e-stat"><b id="eh-pl">…</b><small>Roulette profit</small></div></div>' +
+      '<div class="e-card"><div class="e-h">Automation</div>' +
+      rowT('Roulette auto play', 'Bets your pattern picks when confidence clears your minimum.', tog('eh-ap', rou.autoPlay)) +
+      rowT('Auto giveaways', 'Enters every open giveaway.', tog('eh-gw-t', C.autoGiveaway)) +
+      rowT('Skip buy confirmations', 'Buy and join instantly with the C key.', tog('eh-ab', C.autoBuy)) +
+      '<button class="e-btn dng w" id="eh-stop" style="margin-top:6px">Stop all automation</button></div>' +
+      '<div class="e-card"><div class="e-h">Keys</div><div class="e-keys"><span><kbd>F2</kbd>Show or hide</span><span><kbd>C</kbd>Buy and join open battle</span><span><kbd>F4</kbd>Stop all automation</span></div></div></div>');
+    const ap = $('#eh-ap', d), gw = $('#eh-gw-t', d), ab = $('#eh-ab', d);
+    ap.addEventListener('change', () => { if (!setAutoPlay(ap.checked)) ap.checked = false; });
+    gw.addEventListener('change', () => { C.autoGiveaway = gw.checked; persist('autoGiveaway'); updateStatus(); if (gw.checked) checkGiveaways(); });
+    ab.addEventListener('change', () => { C.autoBuy = ab.checked; persist('autoBuy'); });
+    $('#eh-stop', d).addEventListener('click', stopAll);
+    const money = () => {
+      const pl = $('#eh-pl', d);
+      if (!pl) return;
+      pl.textContent = fmtCents(rou.stats.profit);
+      pl.className = rou.stats.profit > 0 ? 'e-profit' : rou.stats.profit < 0 ? 'e-loss' : '';
+      if (document.activeElement !== ap) ap.checked = rou.autoPlay;
+      $('#eh-gw', d).textContent = gwToday();
+    };
+    const upd = async () => {
+      const [bal, lobby] = await Promise.all([getBalance(), loadLobby().catch(() => null)]);
+      if (!d.isConnected) return;
+      $('#eh-bal', d).textContent = fmtCents(bal);
+      $('#eh-open', d).textContent = lobby ? lobby.open.length : '–';
+      money();
+    };
+    rouUI = () => { if (!d.isConnected) { rouUI = null; return; } money(); };
+    money(); upd(); every(upd, 20000);
+    return d;
+  }
+
+  // ── coinflip ───────────────────────────────────────────────────────────────
+  function gameRowHtml(g, info, me) {
+    const host = g.host && g.host.user && g.host.user.username;
+    const mine = me && g.host && g.host.user && g.host.user.id === me;
+    const usd = g.kind === 'USD';
+    const pot = usd ? fmtCents(g.potCents || 0) : fmtValue(g.potValue || 0);
+    const hostSide = g.host && g.host.side;
+    const joinSide = hostSide === 'HEADS' ? 'TAILS' : hostSide === 'TAILS' ? 'HEADS' : null;
+    const meta = [
+      !usd && info.min != null ? 'Bracket ' + fmtValue(info.min) + ' to ' + fmtValue(info.max) : '',
+      joinSide ? 'You: ' + joinSide[0] + ' vs ' + hostSide[0] : '',
+      info.winPct != null ? info.winPct + '% win' : '',
+    ].filter(Boolean).join(' · ');
+    const cost = info.cost != null ? (info.cost === 0 && !usd ? 'Ready' : fmtCents(info.cost)) : '';
+    const action = mine ? '<span class="e-chip">Yours</span>'
+      : info.can ? '<button class="e-btn sm" data-af-join="' + esc(g.id) + '" data-kind="' + esc(g.kind) + '">Join</button>'
+      : '<span class="e-chip">No match</span>';
+    return '<div class="e-game"><div style="min-width:0"><div class="e-game-t"><span class="e-kind ' + (usd ? 'usd' : 'it') + '">' + (usd ? '$' : 'IT') + '</span>' +
+      esc(pot) + ' · ' + esc(host || '?') + '</div><div class="e-game-d">' + (esc(meta) || '&nbsp;') + '</div></div>' +
+      '<div class="e-game-c' + (info.can ? ' ok' : '') + '">' + esc(cost) + '</div>' + action + '</div>';
+  }
+
+  function tabCoinflip() {
+    const d = h('<div class="e-stack">' +
+      '<div class="e-card"><div class="e-h">Buy to match</div>' +
+      '<div class="e-line-d" style="margin-bottom:10px">Buys marketplace limiteds so your items plus the purchase land inside the open battle\'s value bracket, then joins it. Press <kbd>C</kbd> with a battle open, or use the button.</div>' +
+      '<div class="e-row" style="margin-bottom:10px"><span class="e-chip" id="af-target">…</span></div>' +
+      '<button class="e-btn pri w" id="af-buy-btn">Buy and join</button><div class="e-res" id="af-buy-status"></div></div>' +
+      '<div class="e-card"><div class="e-h"><span>Joinable battles</span><span class="e-chip" id="ec-aff">Loading</span></div><div id="af-games"><div class="e-empty">Loading…</div></div></div></div>');
+    const tgt = $('#af-target', d), btn = $('#af-buy-btn', d), gamesEl = $('#af-games', d);
+    const updTarget = () => {
+      const id = currentBattleId();
+      tgt.textContent = !location.pathname.startsWith('/coinflip') ? 'Open a coinflip battle to target it' : id ? 'Target battle …' + id.slice(-6) : 'No battle open yet';
+      tgt.className = 'e-chip' + (id && location.pathname.startsWith('/coinflip') ? ' ok' : '');
+    };
+    updTarget(); every(updTarget, 1500);
+    btn.addEventListener('click', () => {
+      const id = currentBattleId();
+      if (!id) { toast('Open a battle first (View or Join).', 'warn'); return; }
+      runBuy(id, btn, { skipConfirm: C.autoBuy });
+    });
+    const refresh = () => loadLobby().then((r) => {
+      if (!gamesEl.isConnected) return;
+      const rows = r.open.map((g) => gameRowHtml(g, r.byId[g.id] || {}, r.me)).join('');
+      const mineRows = r.mine.map((g) => gameRowHtml(g, {}, r.me)).join('');
+      $('#ec-aff', d).textContent = r.afford + ' of ' + r.open.length + ' affordable';
+      gamesEl.innerHTML = (rows || '<div class="e-empty">No open battles right now.</div>') +
+        (mineRows ? '<div class="e-sec">Your open battles</div>' + mineRows : '');
+      gamesEl._games = {};
+      for (const g of r.open.concat(r.mine)) gamesEl._games[g.id] = g;
+    }).catch((e) => { if (gamesEl.isConnected && !gamesEl._games) gamesEl.innerHTML = '<div class="e-empty">Could not load battles: ' + esc(errMsg(e)) + '</div>'; });
+    refresh(); every(refresh, 12000);
+    d.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-af-join]');
+      if (!b || !gamesEl._games) return;
+      const g = gamesEl._games[b.getAttribute('data-af-join')];
+      if (!g) return;
+      if (b.getAttribute('data-kind') === 'USD') joinUsd(g, b);
+      else runBuy(g.id, b, { skipConfirm: C.autoBuy });
+    });
+    return d;
+  }
+
+  // ── roulette ───────────────────────────────────────────────────────────────
+  function tabRoulette() {
+    const pair = (idN, idM, n, m) => '<div class="e-pair">' + sel(idN, STREAK_OPTS, n) + sel(idM, MULT_OPTS, m) + '</div>';
+    const d = h('<div class="e-stack">' +
+      '<div class="e-card"><div class="e-h"><span>Recent rounds</span><span class="e-chip" id="er-counts">…</span></div><div class="e-cells" id="er-last"><span class="e-line-d">Loading…</span></div></div>' +
+      '<div class="e-card"><div class="e-h"><span>Next round</span><span class="e-chip" id="er-state">Loading</span></div>' +
+      '<div class="e-pred"><div class="e-pred-badge idle" id="er-badge">–</div><div class="e-pred-t"><div class="e-pred-n" id="er-pred">…</div><div class="e-line-d" id="er-why"></div></div>' +
+      '<div class="e-pred-c"><b id="er-conf">–</b><small>confidence</small></div></div><div class="e-chips" id="er-alts"></div></div>' +
+      '<div class="e-card"><div class="e-h">Pattern source</div><div class="e-seg" id="er-mode"><button data-m="preset">Built-in</button><button data-m="adaptive">Adaptive</button><button data-m="custom">My patterns</button></div>' +
+      '<div class="e-note" id="er-modedesc"></div></div>' +
+      '<div class="e-card"><div class="e-h">Auto play</div>' +
+      rowT('Enable auto play', 'Bets each round when confidence is at or above your minimum. Cannot run with auto learn.', tog('er-ap', rou.autoPlay)) +
+      '<div class="e-g2">' + fld('Bet amount', sel('er-amt', AMT_OPTS, rou.betCents == null ? '' : rou.betCents)) + fld('Max bet per round', sel('er-cap', CAP_OPTS, rou.betCap == null ? '' : rou.betCap)) + '</div>' +
+      '<div class="e-g2">' + fld('Minimum confidence', sel('er-conf-min', CONF_OPTS, rou.minConf)) + fld('Stop after losing', sel('er-ls', STREAK_OPTS, rou.lossStreakStop == null ? 0 : rou.lossStreakStop)) + '</div>' +
+      '<div class="e-g2">' + fld('Stop at loss of', sel('er-sl', LOSS_OPTS, rou.stopLoss == null ? '' : rou.stopLoss)) + fld('Stop at profit of', sel('er-tp', LOSS_OPTS, rou.takeProfit == null ? '' : rou.takeProfit)) + '</div>' +
+      '<div class="e-sec">Change bet size after a streak</div>' +
+      '<div class="e-g2">' + fld('After wins', pair('er-rwn', 'er-rwm', rou.ruleWinN, rou.ruleWinM)) + fld('After losses', pair('er-rln', 'er-rlm', rou.ruleLossN, rou.ruleLossM)) + '</div></div>' +
+      '<div class="e-card"><div class="e-h">Auto learn</div>' +
+      rowT('Enable auto learn', 'Plays every round at a small fixed bet and feeds results into adaptive mode. Cannot run with auto play.', tog('er-al', rou.autoLearn)) +
+      '<div class="e-g2">' + fld('Bet per round', sel('er-lamt', LEARN_OPTS, rou.learnCents || rou.minCents)) + fld('Matches', sel('er-lm', MATCH_OPTS, rou.learnTarget)) + '</div>' +
+      '<div class="e-note" id="er-learn"></div></div>' +
+      '<div class="e-card"><div class="e-h">Session</div><div class="e-g4">' +
+      '<div class="e-stat"><b id="er-rec">–</b><small>Record</small></div><div class="e-stat"><b id="er-profit">–</b><small>Profit</small></div>' +
+      '<div class="e-stat"><b id="er-bets">–</b><small>Bets</small></div><div class="e-stat"><b id="er-run">–</b><small>Status</small></div></div>' +
+      '<div class="e-row" style="margin-top:12px"><button class="e-btn sm" id="er-export">Export data</button><button class="e-btn sm" id="er-import">Import data</button><button class="e-btn sm dng" id="er-reset">Reset session</button>' +
+      '<input type="file" id="er-file" accept=".json" style="display:none"></div></div></div>');
+
+    $$('#er-mode button', d).forEach((b) => b.addEventListener('click', () => { rou.mode = b.dataset.m; saveRou(); upd(); }));
+    const num = (v) => (v === '' ? null : +v);
+    bind(d, '#er-amt', (v) => { rou.betCents = num(v); saveRou(); });
+    bind(d, '#er-cap', (v) => { rou.betCap = num(v); saveRou(); });
+    bind(d, '#er-conf-min', (v) => { rou.minConf = +v; saveRou(); upd(); });
+    bind(d, '#er-ls', (v) => { rou.lossStreakStop = +v || null; saveRou(); });
+    bind(d, '#er-sl', (v) => { rou.stopLoss = num(v); saveRou(); });
+    bind(d, '#er-tp', (v) => { rou.takeProfit = num(v); saveRou(); });
+    bind(d, '#er-rwn', (v) => { rou.ruleWinN = +v; saveRou(); });
+    bind(d, '#er-rwm', (v) => { rou.ruleWinM = +v; saveRou(); });
+    bind(d, '#er-rln', (v) => { rou.ruleLossN = +v; saveRou(); });
+    bind(d, '#er-rlm', (v) => { rou.ruleLossM = +v; saveRou(); });
+    bind(d, '#er-lamt', (v) => { rou.learnCents = num(v); saveRou(); });
+    bind(d, '#er-lm', (v) => { rou.learnTarget = +v; saveRou(); upd(); });
+    const ap = $('#er-ap', d), al = $('#er-al', d);
+    ap.addEventListener('change', () => { if (!setAutoPlay(ap.checked)) ap.checked = false; upd(); });
+    al.addEventListener('change', () => { if (!setAutoLearn(al.checked)) al.checked = false; upd(); });
+    $('#er-export', d).addEventListener('click', () => {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([JSON.stringify(rou, null, 2)], { type: 'application/json' }));
+      a.download = 'astraflip-roulette-data.json'; a.click(); URL.revokeObjectURL(a.href);
+      toast('Roulette data exported.', 'success');
+    });
+    const fileIn = $('#er-file', d);
+    $('#er-import', d).addEventListener('click', () => fileIn.click());
+    fileIn.addEventListener('change', () => {
+      const f = fileIn.files && fileIn.files[0];
+      if (!f) return;
+      const rd = new FileReader();
+      rd.onload = () => {
+        try {
+          const inc = JSON.parse(rd.result);
+          rou.stats = Object.assign(rouDefaults().stats, inc.stats || {});
+          rou.patterns = inc.patterns || {};
+          rou.learnDone = inc.learnDone || 0;
+          saveRou(); upd(); toast('Roulette data imported.', 'success');
+        } catch (e) { toast('Import failed: that file is not valid roulette data.', 'error'); }
+      };
+      rd.readAsText(f);
+    });
+    $('#er-reset', d).addEventListener('click', () => {
+      if (!confirm('Reset session stats, streaks and the pending bet? Learned patterns are kept.')) return;
+      rou.stats = rouDefaults().stats; rou.pending = null; rou.learnDone = 0; saveRou(); upd();
+    });
+
+    const setText = (id, t) => { const el = $(id, d); if (el) el.textContent = t; };
+    const setChip = (id, t, kind) => { const el = $(id, d); if (el) { el.textContent = t; el.className = 'e-chip' + (kind ? ' ' + kind : ''); } };
+    function upd() {
+      if (!d.isConnected) { if (rouUI === upd) rouUI = null; return; }
+      const act = document.activeElement;
+      if (act !== ap) ap.checked = rou.autoPlay;
+      if (act !== al) al.checked = rou.autoLearn;
+      $$('#er-mode button', d).forEach((b) => b.classList.toggle('on', b.dataset.m === rou.mode));
+      setText('#er-modedesc', MODE_DESC[rou.mode]);
+      const s = rou.stats, why = rouStopped();
+      setText('#er-rec', s.wins + 'W / ' + s.losses + 'L');
+      const pf = $('#er-profit', d);
+      pf.textContent = fmtCents(s.profit); pf.className = s.profit > 0 ? 'e-profit' : s.profit < 0 ? 'e-loss' : '';
+      setText('#er-bets', String(s.played));
+      const run = $('#er-run', d);
+      run.textContent = why ? 'Stopped' : (rou.autoPlay || rou.autoLearn) ? 'Running' : 'Idle';
+      run.className = why ? 'e-loss' : (rou.autoPlay || rou.autoLearn) ? 'e-profit' : '';
+      setText('#er-learn', 'Played ' + rou.learnDone + (rou.learnTarget ? ' of ' + rou.learnTarget : '') + ' · adaptive has learned ' + Object.keys(rou.patterns).length + ' patterns');
+      const v = rouView();
+      if (!v) return;
+      $('#er-last', d).innerHTML = v.sides.slice(0, 24).map((x, i) => cell(symOf(x), { latest: i === 0 })).join('') || '<span class="e-line-d">No rounds yet.</span>';
+      const cnt = { H: 0, T: 0, E: 0 };
+      v.seq.forEach((x) => { cnt[x]++; });
+      setText('#er-counts', 'Last ' + v.seq.length + ': H ' + cnt.H + ' · T ' + cnt.T + ' · E ' + cnt.E);
+      const badge = $('#er-badge', d), alts = $('#er-alts', d);
+      if (v.rolling) {
+        setChip('#er-state', 'Round rolling', 'warn');
+        badge.className = 'e-pred-badge idle'; badge.textContent = '…'; badge.style.removeProperty('--c');
+        setText('#er-pred', 'Waiting for next round'); setText('#er-why', 'Betting opens when the next round starts.'); setText('#er-conf', '–'); alts.innerHTML = '';
+        return;
+      }
+      if (!v.pick) {
+        setChip('#er-state', 'No signal', '');
+        badge.className = 'e-pred-badge idle'; badge.textContent = '–'; badge.style.removeProperty('--c');
+        setText('#er-pred', 'No pick yet');
+        setText('#er-why', rou.mode === 'custom' ? 'None of your patterns match the latest rounds.' : v.seq.length < 10 ? 'Needs 10 rounds of history (have ' + v.seq.length + ').' : 'No detector is firing right now.');
+        setText('#er-conf', '–'); alts.innerHTML = '';
+        return;
+      }
+      const p = v.pick, ok = p.confidence >= rou.minConf;
+      setChip('#er-state', ok ? 'Above your minimum' : 'Below your minimum', ok ? 'ok' : 'warn');
+      badge.className = 'e-pred-badge'; badge.style.setProperty('--c', SIDE_RGB[p.side] || '#888'); badge.textContent = p.side;
+      setText('#er-pred', FULL[p.side] || p.side);
+      setText('#er-why', p.label + ' · ' + p.desc);
+      setText('#er-conf', p.confidence + '%');
+      const pend = rou.pending && v.cur && rou.pending.roundId === v.cur.id ? '<span class="e-chip ok">Bet placed ' + fmtCents(rou.pending.amount) + '</span>' : '';
+      alts.innerHTML = pend + '<span class="e-chip ' + (p.risk === 'LOW' ? 'ok' : p.risk === 'MED' ? 'warn' : 'bad') + '">' + p.risk.toLowerCase() + ' risk</span>' +
+        v.list.filter((x) => x !== p && x.side !== p.side).map((x) => '<span class="e-chip">' + x.side + ' ' + x.confidence + '%</span>').join('');
+    }
+    rouUI = upd; upd(); rouLastPoll = 0;
+    return d;
+  }
+
+  // ── patterns ───────────────────────────────────────────────────────────────
+  function tabPatterns() {
+    const d = h('<div class="e-stack">' +
+      '<div class="e-card"><div class="e-h">Add your patterns</div>' +
+      '<textarea id="ep-in" class="e-in" rows="3" spellcheck="false" placeholder="HHT>T&#10;Streak break | HHH>T&#10;THT>H"></textarea>' +
+      '<div class="e-note" style="margin:8px 0 12px">One per line. Write the last results, then &gt; and what comes next. Letters are H, T and E, and * matches any result. Put a name before | if you like.</div>' +
+      '<div class="e-row"><button class="e-btn pri" id="ep-add">Add patterns</button><button class="e-btn" id="ep-copy">Copy my list</button></div></div>' +
+      '<div class="e-card"><div class="e-h"><span>Your patterns</span><span class="e-chip" id="ep-n">…</span></div><div id="ep-list"></div>' +
+      '<div class="e-note">Hit rates come from the roulette rounds this script has logged on this device. Every pattern starts at 70% confidence and moves with its real record, so a pattern that stops hitting stops getting picked once it falls under your minimum confidence.</div></div></div>');
+    const list = $('#ep-list', d), input = $('#ep-in', d);
+    let lastSig = '';
+    function render(force) {
+      if (!d.isConnected) { if (rouUI === render) rouUI = null; return; }
+      const hist = rlogArr(), v = rouView(), seq = v ? v.seq : [];
+      const sig = hist.length + '|' + customPats.map((p) => p.id + p.on).join() + '|' + seq.slice(-12).join('');
+      if (!force && sig === lastSig) return;
+      lastSig = sig;
+      $('#ep-n', d).textContent = customPats.length + ' saved · ' + hist.length + ' rounds logged';
+      if (!customPats.length) { list.innerHTML = '<div class="e-empty">No patterns yet. Add a few above.</div>'; return; }
+      list.innerHTML = customPats.map((p) => {
+        const st = patStats(p, hist);
+        const rate = st.occ ? Math.round(100 * st.hits / st.occ) : null;
+        const delta = rate == null ? 0 : rate - 50;
+        const now = p.on && seq.length && matchAt(seq, p.seq, seq.length);
+        const cells = p.seq.split('').map((c) => cell(c, { sm: true })).join('') + '<span class="e-arrow">→</span>' + cell(p.next, { sm: true });
+        return '<div class="e-pat' + (p.on ? '' : ' off') + '" data-id="' + esc(p.id) + '">' +
+          '<label class="e-tog"><input type="checkbox" data-act="tog"' + (p.on ? ' checked' : '') + ' aria-label="Use this pattern"><span></span></label>' +
+          '<div class="e-pat-m"><div class="e-pat-seq">' + cells + (now ? '<span class="e-chip ok" style="margin-left:6px">Matching now</span>' : '') + '</div><div class="e-line-d">' + esc(p.name || 'Untitled') + '</div></div>' +
+          '<div class="e-pat-s"><b>' + (rate == null ? '–' : rate + '%') + '</b><small>' + (st.occ ? st.hits + ' of ' + st.occ + ' · ' + (delta >= 0 ? '+' : '') + delta + ' vs 50%' : 'no data yet') + '</small></div>' +
+          '<button class="e-btn sm" data-act="del" aria-label="Delete pattern">Delete</button></div>';
+      }).join('');
+    }
+    $('#ep-add', d).addEventListener('click', () => {
+      const r = addPatterns(input.value);
+      if (r.added) { input.value = ''; toast('Added ' + r.added + ' pattern' + (r.added === 1 ? '' : 's') + (r.dup ? ', skipped ' + r.dup + ' duplicate' + (r.dup === 1 ? '' : 's') : '') + '.', 'success'); }
+      else if (r.bad) toast('Could not read that. Use the form HHT>T (letters H, T, E or *, then > and one letter).', 'error');
+      else if (r.dup) toast('Those patterns are already in your list.', 'info');
+      render(true);
+    });
+    $('#ep-copy', d).addEventListener('click', () => {
+      const txt = customPats.map((p) => (p.name ? p.name + ' | ' : '') + p.seq + '>' + p.next).join('\n');
+      if (!txt) { toast('Nothing to copy yet.', 'info'); return; }
+      (navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(txt) : Promise.reject()).then(
+        () => toast('Copied ' + customPats.length + ' patterns.', 'success'),
+        () => { input.value = txt; input.select(); toast('Could not reach the clipboard. The list is in the box above.', 'warn'); });
+    });
+    list.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-act="del"]');
+      if (!b) return;
+      const id = b.closest('.e-pat').dataset.id;
+      customPats = customPats.filter((p) => p.id !== id); saveCustom(); render(true);
+    });
+    list.addEventListener('change', (e) => {
+      const t = e.target.closest('[data-act="tog"]');
+      if (!t) return;
+      const p = customPats.find((x) => x.id === t.closest('.e-pat').dataset.id);
+      if (p) { p.on = t.checked; saveCustom(); render(true); }
+    });
+    rouUI = () => render(false); render(true); rouLastPoll = 0;
+    return d;
+  }
+
+  // ── insights ───────────────────────────────────────────────────────────────
+  function predCard(title, preds, subtitle) {
+    const top = preds[0];
+    let html = '<div class="e-card"><div class="e-h"><span>' + title + '</span><span class="e-chip">' + esc(subtitle) + '</span></div>';
+    if (!top) return html + '<div class="e-line-d">Not enough history to predict yet.</div></div>';
+    html += '<div class="e-pred"><div class="e-pred-badge" style="--c:' + (SIDE_RGB[top.side] || '#888') + '">' + top.side + '</div>' +
+      '<div class="e-pred-t"><div class="e-pred-n">Next: ' + (FULL[top.side] || top.side) + '</div><div class="e-line-d">' + esc(top.label) + '</div></div>' +
+      '<div class="e-pred-c"><b>' + top.confidence + '%</b><small>' + top.risk.toLowerCase() + ' risk</small></div></div>' +
+      '<div class="e-note" style="margin-top:8px">' + esc(top.desc) + '</div>';
+    const rest = preds.slice(1);
+    if (rest.length) html += '<div class="e-chips">' + rest.map((p) => '<span class="e-chip">' + p.side + ' ' + p.confidence + '%</span>').join('') + '</div>';
+    return html + '</div>';
+  }
+
+  function tabInsights() {
+    const d = h('<div class="e-stack"><div id="ei-pred" class="e-stack"><div class="e-card"><div class="e-empty">Loading…</div></div></div><div id="ei-hist"></div></div>');
+    const fillPred = async () => {
+      try {
+        const [hist, rou_] = await Promise.all([apiGet('/api/coinflips/history?limit=100').catch(() => null), apiGet('/api/roulette').catch(() => null)]);
+        const cfSeq = ((hist && hist.games) || []).filter((g) => g.status === 'COMPLETED' && g.result).slice(0, 100).reverse().map((g) => symOf(g.result)).filter(Boolean);
+        const rouSeq = ((rou_ && rou_.state && rou_.state.recent) || []).map((r) => r && symOf(r.side)).filter(Boolean).slice(0, 80).reverse();
+        const lg = rlogArr();
+        if (!$('#ei-pred', d)) return;
+        $('#ei-pred', d).innerHTML =
+          predCard('Coinflip', predictSeq(cfSeq, { hist: cfSeq }), cfSeq.length + ' games') +
+          predCard('Roulette', predictSeq(rouSeq, { hist: lg.length >= rouSeq.length ? lg : rouSeq }), rouSeq.length + ' rounds') +
+          '<div class="e-note" style="margin:0">Outcomes come from drand and are provably random. Confidence here measures how strongly a pattern has shown up in recent results, not a promise about the next one.</div>';
+      } catch (e) {}
+    };
+    const fillHist = async () => {
+      const el = $('#ei-hist', d);
+      if (!el) return;
+      try {
+        const [data, me] = await Promise.all([apiGet('/api/coinflips/history?limit=100'), getMyId()]);
+        const all = ((data && data.games) || []).filter((g) => g.status === 'COMPLETED' && g.result);
+        const games = all.slice(0, 100), pat = spotCoinflip(all);
+        let hh = 0, tt = 0, yw = 0, yl = 0, big = 0, bigTxt = '';
+        for (const g of games) {
+          if (g.result === 'HEADS') hh++; else tt++;
+          const pv = g.kind === 'USD' ? (g.potCents || 0) / 100 : (g.potValue || 0) / 1000;
+          if (pv > big) { big = pv; bigTxt = g.kind === 'USD' ? fmtCents(g.potCents || 0) : fmtValue(g.potValue || 0); }
+          const mineG = me && ((g.host && g.host.user && g.host.user.id === me) || (g.joiner && g.joiner.user && g.joiner.user.id === me));
+          if (mineG) { if (g.winnerId === me) yw++; else yl++; }
+        }
+        const tags = [].concat(pat.patterns, pat.streak ? ['streak ' + pat.streak] : []);
+        const rows = games.slice(0, 30).map((g) => {
+          const pot = g.kind === 'USD' ? fmtCents(g.potCents || 0) : fmtValue(g.potValue || 0);
+          const w = g.winnerId ? (g.host && g.host.user && g.host.user.id === g.winnerId ? g.host.user.username : g.joiner && g.joiner.user && g.joiner.user.id === g.winnerId ? g.joiner.user.username : '?') : '?';
+          const mineG = me && ((g.host && g.host.user && g.host.user.id === me) || (g.joiner && g.joiner.user && g.joiner.user.id === me));
+          const you = mineG ? (g.winnerId === me ? '<span class="e-chip ok">You won</span>' : '<span class="e-chip bad">You lost</span>') : '';
+          return '<div class="e-game" style="grid-template-columns:auto minmax(0,1fr) auto"><span>' + cell(symOf(g.result), { sm: true }) + '</span>' +
+            '<div style="min-width:0"><div class="e-game-t">' + esc(pot) + ' · ' + esc(w) + '</div><div class="e-game-d">' + (g.kind === 'USD' ? 'Dollars' : 'Items') + (g.completedAt ? ' · ' + fmtTime(g.completedAt) : '') + '</div></div>' + you + '</div>';
+        }).join('');
+        el.innerHTML = '<div class="e-card"><div class="e-h"><span>Coinflip history</span><span class="e-chip">' + (tags.length ? esc(tags.join('  ')) : 'no pattern') + '</span></div>' +
+          '<div class="e-g4"><div class="e-stat"><b>' + hh + '</b><small>Heads</small></div><div class="e-stat"><b>' + tt + '</b><small>Tails</small></div>' +
+          '<div class="e-stat"><b>' + (me ? yw + 'W / ' + yl + 'L' : '–') + '</b><small>You</small></div><div class="e-stat"><b>' + (bigTxt || '–') + '</b><small>Biggest pot</small></div></div>' +
+          '<div style="margin-top:10px">' + (rows || '<div class="e-empty">No completed games yet.</div>') + '</div></div>';
+      } catch (e) { if (!el.innerHTML) el.innerHTML = '<div class="e-card"><div class="e-empty">Could not load history: ' + esc(errMsg(e)) + '</div></div>'; }
+    };
+    fillPred(); fillHist(); every(fillPred, 8000); every(fillHist, 20000);
+    return d;
+  }
+
+  // ── giveaways ──────────────────────────────────────────────────────────────
+  function tabGiveaways() {
+    const d = h('<div class="e-stack">' +
+      '<div class="e-card"><div class="e-h">Auto joiner</div>' +
+      rowT('Enter giveaways automatically', 'Checks for open giveaways and enters each one as it appears.', tog('eg-on', C.autoGiveaway)) +
+      '<div class="e-g2">' + fld('Check every', sel('eg-every', EVERY_OPTS, C.gwEvery)) + fld('Minimum value', sel('eg-min', GWMIN_OPTS, C.gwMinValue)) + '</div>' +
+      '<div class="e-g4" style="margin-top:12px"><div class="e-stat"><b id="eg-total">0</b><small>Entered</small></div><div class="e-stat"><b id="eg-today">0</b><small>Today</small></div>' +
+      '<div class="e-stat"><b id="eg-fail">0</b><small>Skipped</small></div><div class="e-stat"><b id="eg-last">–</b><small>Last entry</small></div></div>' +
+      '<div class="e-row" style="margin-top:12px"><button class="e-btn pri" id="eg-now">Enter all now</button><span class="e-chip" id="eg-chk">Not checked yet</span></div></div>' +
+      '<div class="e-card"><div class="e-h"><span>Open giveaways</span><span class="e-chip" id="eg-count">0</span></div><div id="eg-open"></div></div>' +
+      '<div class="e-card"><div class="e-h"><span>Recent activity</span><button class="e-btn sm" id="eg-reset">Reset stats</button></div><div id="eg-log"></div></div></div>');
+    const on = $('#eg-on', d), now_ = $('#eg-now', d);
+    on.addEventListener('change', () => { C.autoGiveaway = on.checked; persist('autoGiveaway'); updateStatus(); if (on.checked) checkGiveaways(); });
+    bind(d, '#eg-every', (v) => { C.gwEvery = +v; persist('gwEvery'); });
+    bind(d, '#eg-min', (v) => { C.gwMinValue = +v; persist('gwMinValue'); ui(); });
+    now_.addEventListener('click', () => { now_.disabled = true; checkGiveaways(true).then(() => { now_.disabled = false; }); });
+    $('#eg-reset', d).addEventListener('click', () => {
+      if (!confirm('Reset giveaway stats and the list of giveaways already entered?')) return;
+      GW.stats = { count: 0, lastTs: 0, fails: 0, log: [] }; GW.ids.clear(); GW.skip = {}; GW.tries = {}; saveGw(); ui();
+    });
+    function ui() {
+      if (!d.isConnected) { if (GW.ui === ui) GW.ui = null; return; }
+      const st = GW.stats;
+      $('#eg-total', d).textContent = st.count; $('#eg-today', d).textContent = gwToday();
+      $('#eg-fail', d).textContent = st.fails; $('#eg-last', d).textContent = st.lastTs ? fmtTime(st.lastTs) : '–';
+      $('#eg-chk', d).textContent = GW.busy ? 'Checking…' : GW.checkedAt ? 'Checked ' + fmtTime(GW.checkedAt) : 'Not checked yet';
+      if (document.activeElement !== on) on.checked = C.autoGiveaway;
+      const open = GW.list.filter(gwOpen);
+      $('#eg-count', d).textContent = String(open.length);
+      $('#eg-open', d).innerHTML = open.length ? open.map((g) => {
+        let chip = '<span class="e-chip">Open</span>';
+        if (gwMine(g)) chip = '<span class="e-chip ok">Entered</span>';
+        else if ((GW.skip[g.id] || 0) > Date.now()) chip = '<span class="e-chip warn">Retrying later</span>';
+        else if (C.gwMinValue && (g.value || 0) < C.gwMinValue) chip = '<span class="e-chip">Below minimum</span>';
+        else if (C.autoGiveaway) chip = '<span class="e-chip warn">Queued</span>';
+        return '<div class="e-game" style="grid-template-columns:minmax(0,1fr) auto"><div style="min-width:0"><div class="e-game-t">' + esc(gwName(g)) + '</div><div class="e-game-d">Value ' + esc(fmtValue(g.value || 0)) + '</div></div>' + chip + '</div>';
+      }).join('') : '<div class="e-empty">No open giveaways right now.</div>';
+      $('#eg-log', d).innerHTML = st.log.length ? '<div style="max-height:220px;overflow-y:auto">' + st.log.slice(0, 25).map((e) =>
+        '<div class="e-game" style="grid-template-columns:auto minmax(0,1fr) auto"><span class="e-game-d">' + fmtTime(e.ts) + '</span><span class="e-game-t">' + esc(e.name) + '</span>' +
+        (e.ok === false ? '<span class="e-chip bad">Skipped</span>' : '<span class="e-chip ok">Entered</span>') + '</div>').join('') + '</div>' : '<div class="e-empty">No giveaway activity yet.</div>';
+    }
+    GW.ui = ui; ui();
+    if (!GW.checkedAt) loadGwList().then(ui).catch(() => {});
+    every(ui, 5000);
+    return d;
+  }
+
+  // ── settings ───────────────────────────────────────────────────────────────
+  function tabSettings() {
+    const d = h('<div class="e-stack">' +
+      '<div class="e-card"><div class="e-h">Automation</div>' +
+      rowT('Skip buy confirmations', 'Buy and join instantly. Your spend cap still applies.', tog('es-ab', C.autoBuy)) +
+      rowT('Auto giveaways', 'Enter every open giveaway automatically.', tog('es-gw', C.autoGiveaway)) +
+      rowT('Notifications', 'Show toasts for bets, buys and giveaways.', tog('es-nf', C.notifications)) +
+      '<div class="e-g2" style="margin-top:12px">' + fld('Max spend per buy', sel('es-max', SPEND_OPTS, C.maxSpend)) +
+      fld('Panel opacity', '<input type="range" class="e-in" id="es-op" min="0.4" max="1" step="0.02" value="' + C.opacity + '">') + '</div></div>' +
+      '<div class="e-card"><div class="e-h">Data on this device</div>' +
+      '<div class="e-line-d" style="margin-bottom:10px">Roulette history log: ' + rlog.seq.length + ' rounds. Learned patterns: ' + Object.keys(rou.patterns).length + '. Your patterns: ' + customPats.length + '.</div>' +
+      '<div class="e-row"><button class="e-btn sm" id="es-clog">Clear history log</button><button class="e-btn sm" id="es-clearn">Forget learned patterns</button></div></div>' +
+      '<div class="e-card"><div class="e-h">About</div><div class="e-line-d">' + BRAND + ' v' + VER + ' for astraflip.com. Outcomes are drand-provably-random, so pattern stats describe what happened, not what has to happen next. Use the stop limits and spend cap, and never bet more than you can lose.</div></div></div>');
+    const t = (id, k, after) => { const el = $(id, d); el.addEventListener('change', () => { C[k] = el.checked; persist(k); if (after) after(el.checked); updateStatus(); }); };
+    t('#es-ab', 'autoBuy'); t('#es-gw', 'autoGiveaway', (v) => { if (v) checkGiveaways(); }); t('#es-nf', 'notifications');
+    bind(d, '#es-max', (v) => { C.maxSpend = +v; persist('maxSpend'); });
+    $('#es-op', d).addEventListener('input', (e) => { C.opacity = +e.target.value; persist('opacity'); if (S.panel) S.panel.style.setProperty('--e-op', C.opacity); });
+    $('#es-clog', d).addEventListener('click', () => { if (confirm('Clear the roulette history log? Pattern hit rates will start from zero.')) { rlog = { seq: '', last: null }; ls.set(RLOG_KEY, rlog); swTab('settings'); } });
+    $('#es-clearn', d).addEventListener('click', () => { if (confirm('Forget every learned pattern weight used by Adaptive mode?')) { rou.patterns = {}; saveRou(); swTab('settings'); } });
+    return d;
+  }
+
+  // ── panel + pill shell ─────────────────────────────────────────────────────
+  const TABS = {
+    home: tabHome, coinflip: tabCoinflip, roulette: tabRoulette, patterns: tabPatterns,
+    insights: tabInsights, giveaways: tabGiveaways, settings: tabSettings,
+  };
+  const TAB_LIST = [['home', 'Home'], ['coinflip', 'Coinflip'], ['roulette', 'Roulette'], ['patterns', 'Patterns'], ['insights', 'Insights'], ['giveaways', 'Giveaways'], ['settings', 'Settings']];
+
+  function swTab(t) {
+    if (!TABS[t]) t = 'home';
+    S.tab = t;
+    S.timers.forEach(clearInterval); S.timers = []; rouUI = null; GW.ui = null;
+    if (S.panel) $$('.e-tab', S.panel).forEach((x) => x.classList.toggle('on', x.dataset.t === t));
+    const b = $('#ebody');
+    if (!b) return;
+    b.innerHTML = '';
+    const content = TABS[t]();
+    if (content) b.appendChild(content);
+    b.scrollTop = 0;
+    updateStatus();
+  }
+
+  function clampPanel() {
+    const p = S.panel;
+    if (!p || !p.classList.contains('open') || p.style.left === '') return;
+    const r = p.getBoundingClientRect();
+    p.style.left = cl(r.left, 0, Math.max(0, window.innerWidth - r.width)) + 'px';
+    p.style.top = cl(r.top, 0, Math.max(0, window.innerHeight - 56)) + 'px';
+  }
+
+  function buildP() {
+    const p = document.createElement('div');
+    p.id = 'ep';
+    p.style.setProperty('--e-op', C.opacity);
+    p.style.top = '16px'; p.style.right = '16px';
+    p.innerHTML =
+      '<div class="e-hd" id="edrag"><img src="' + LOGO + '" alt=""><div class="e-hd-t">' + BRAND + ' Tools<small>v' + VER + '</small></div><div class="e-hd-sp"></div>' +
+      '<span class="e-status" id="e-status">Automation off</span>' +
+      '<button class="e-ib" id="emin" title="Minimize" aria-label="Minimize">' + ICONS.min + '</button>' +
+      '<button class="e-ib" id="ecl" title="Close (F2)" aria-label="Close">' + ICONS.x + '</button></div>' +
+      '<div class="e-main"><nav class="e-rail">' +
+      TAB_LIST.map((t) => '<button class="e-tab" data-t="' + t[0] + '" title="' + t[1] + '">' + ICONS[t[0]] + '<span>' + t[1] + '</span></button>').join('') +
+      '</nav><div class="e-body" id="ebody"></div></div>' +
+      '<div class="e-ft"><span>' + BRAND + ' v' + VER + '</span><span>astraflip.com</span></div>';
+    $('#ecl', p).addEventListener('click', closeP);
+    $('#emin', p).addEventListener('click', minimizeToPill);
+    $$('.e-tab', p).forEach((b) => b.addEventListener('click', () => swTab(b.dataset.t)));
+    initDrag(p);
+    return p;
+  }
+  function openP(tab) {
+    removePill();
+    const first = !S.panel;
+    if (first) { S.panel = buildP(); document.body.appendChild(S.panel); }
+    S.panel.classList.add('open');
+    if (first) {
+      const r = S.panel.getBoundingClientRect();
+      const pos = C.pos && typeof C.pos.left === 'number' ? C.pos : { left: r.left, top: r.top };
+      S.panel.style.right = 'auto'; S.panel.style.left = pos.left + 'px'; S.panel.style.top = pos.top + 'px';
+    }
+    clampPanel();
+    swTab(tab || S.tab);
+  }
+  function closeP() { if (S.panel) S.panel.classList.remove('open'); }
+
+  function initDrag(p) {
+    const hdr = $('#edrag', p);
+    let on = false, ox = 0, oy = 0;
+    hdr.addEventListener('pointerdown', (e) => {
+      if (e.target.closest('button')) return;
+      e.preventDefault();
+      const r = p.getBoundingClientRect();
+      ox = e.clientX - r.left; oy = e.clientY - r.top; on = true;
+      p.style.right = 'auto'; p.style.left = r.left + 'px'; p.style.top = r.top + 'px';
+      hdr.setPointerCapture(e.pointerId);
+    });
+    hdr.addEventListener('pointermove', (e) => {
+      if (!on) return;
+      e.preventDefault();
+      p.style.left = cl(e.clientX - ox, 0, Math.max(0, window.innerWidth - p.offsetWidth)) + 'px';
+      p.style.top = cl(e.clientY - oy, 0, Math.max(0, window.innerHeight - 56)) + 'px';
+    });
+    const stop = () => { if (!on) return; on = false; C.pos = { left: parseInt(p.style.left, 10) || 0, top: parseInt(p.style.top, 10) || 0 }; persist('pos'); };
+    hdr.addEventListener('pointerup', stop);
+    hdr.addEventListener('pointercancel', stop);
+  }
+
+  function minimizeToPill() {
+    if (!S.panel) return;
+    closeP();
+    let pill = document.getElementById('e-pill');
+    if (!pill) {
+      pill = document.createElement('div');
+      pill.id = 'e-pill';
+      pill.style.bottom = '20px'; pill.style.left = '0'; pill.style.right = '0'; pill.style.margin = '0 auto'; pill.style.width = 'fit-content';
+      pill.innerHTML =
+        '<button data-t="coinflip" title="Coinflip" aria-label="Coinflip">' + ICONS.coinflip + '</button>' +
+        '<button data-t="roulette" title="Roulette" aria-label="Roulette">' + ICONS.roulette + '</button>' +
+        '<button class="e-pill-logo" data-t="home" title="Open panel" aria-label="Open panel"><img src="' + LOGO + '" alt=""></button>' +
+        '<button class="e-pill-stop" id="pill-stop" title="Stop all automation (F4)" aria-label="Stop all automation">' + ICONS.stop + '</button>' +
+        '<button id="pill-close" title="Close" aria-label="Close">' + ICONS.x + '</button>';
+      document.body.appendChild(pill);
+      $$('button[data-t]', pill).forEach((b) => b.addEventListener('click', () => openP(b.dataset.t)));
+      $('#pill-stop', pill).addEventListener('click', stopAll);
+      $('#pill-close', pill).addEventListener('click', removePill);
+      let drag = false, dx = 0, dy = 0;
+      pill.addEventListener('pointerdown', (e) => {
+        if (e.target.closest('button')) return;
+        const r = pill.getBoundingClientRect();
+        dx = e.clientX - r.left; dy = e.clientY - r.top; drag = true;
+        pill.style.margin = '0'; pill.style.right = 'auto'; pill.style.bottom = 'auto'; pill.style.left = r.left + 'px'; pill.style.top = r.top + 'px';
+        pill.setPointerCapture(e.pointerId);
+      });
+      pill.addEventListener('pointermove', (e) => {
+        if (!drag) return;
+        pill.style.left = cl(e.clientX - dx, 0, window.innerWidth - pill.offsetWidth) + 'px';
+        pill.style.top = cl(e.clientY - dy, 0, window.innerHeight - pill.offsetHeight) + 'px';
+      });
+      const end = () => { drag = false; };
+      pill.addEventListener('pointerup', end); pill.addEventListener('pointercancel', end);
+    }
+    pill.classList.add('show');
+  }
+  function removePill() { const pill = document.getElementById('e-pill'); if (pill) pill.classList.remove('show'); }
+
+  // ── init ───────────────────────────────────────────────────────────────────
+  function init() {
+    fetchUser();
+    openP('home');
+    setInterval(rouLoop, 1000);
+    setInterval(updateStatus, 3000);
+    gwLoop();
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) checkGiveaways(); });
+    window.addEventListener('resize', clampPanel);
+    new MutationObserver(() => {
+      const open = dialogOpen();
+      if (open && !S.prevDialogOpen) S.dialogOpenedAt = Date.now();
+      S.prevDialogOpen = open;
+    }).observe(document.documentElement, { childList: true, subtree: true });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'F2') {
+        e.preventDefault();
+        if (S.panel && S.panel.classList.contains('open')) closeP(); else openP(S.tab);
+        return;
+      }
+      if (e.key === 'F4') { e.preventDefault(); stopAll(); return; }
+      if (e.key.toLowerCase() !== 'c' || e.ctrlKey || e.altKey || e.metaKey || e.repeat) return;
+      const t = e.target;
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+      const id = currentBattleId();
+      if (!id || !location.pathname.startsWith('/coinflip')) return;
+      runBuy(id, document.getElementById('af-buy-btn'), { skipConfirm: C.autoBuy });
+    });
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();
